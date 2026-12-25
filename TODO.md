@@ -60,6 +60,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T13 • Added GlanceAndTapDraftSheet, LowConfidenceQuickPickChips, and VoiceRejectedRetryBar HITL widgets with accessibility semantics, exports, and widget tests.`
 - `2026-12-25 • T14 • Added standalone examples/airline_crew_demo reference app with airline action registry, TurkishSuffixStemmer catering SKU resolver, seat/location + qty>20 validator, manifest PII redactor, HITL UI flow, and unit/widget/boundary tests.`
 - `2026-12-25 • T15 • Added CorrectionDelta.id, TelemetryStore.markSynced, VoiceAssistantSdk.refreshCatalog fast-loop hook, SqlCipherTelemetryStore with injectable DB/key-provider adapters, 7-day TTL purge, chunked post-upload delete, mandatory PII redaction before write, and unit tests.`
+- `2026-12-25 • T16 • Added pure-Dart streaming Sha256, OtaModelUpdater (SHA-256, base_model_version, bsdiff rejection, backup + atomic POSIX rename), RollbackWatchdog (load-failure & >15% Voice Edit Rate rollback, kill-switch), VoiceAssistantSdk integration, and unit tests.`
 
 ## Task Queue
 
@@ -354,7 +355,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_core && dart test) && (cd packages/voice_assistant_flutter && flutter test)`
   - **Commit:** `feat(telemetry): add encrypted delta store contract, TTL purge, and fast-loop hook`
 
-- [ ] **T16 `[SOFTWARE]` — Safe OTA Updater, Rollback Watchdog & Kill-Switch**
+- [x] **T16 `[SOFTWARE]` — Safe OTA Updater, Rollback Watchdog & Kill-Switch**
   - **Depends on:** `T05`
   - **Files:**
     - Create `packages/voice_assistant_core/lib/src/updates/ota_model_updater.dart`

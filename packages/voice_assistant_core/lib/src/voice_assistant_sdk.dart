@@ -21,6 +21,7 @@ import 'events/voice_event.dart';
 import 'grammar/schema_gbnf_compiler.dart';
 import 'normalizers/fuzzy_catalog_entity_resolver.dart';
 import 'routing/tier1_intent_router.dart';
+import 'updates/rollback_watchdog.dart';
 
 /// Outcome returned by a host [ActionValidator] before emitting a draft.
 @immutable
@@ -102,7 +103,9 @@ class VoiceAssistantSdk {
     this.actionValidator,
     this.modelFileValidator,
     this.validateModelFiles = true,
-  }) {
+    this.rollbackWatchdog,
+    bool killSwitchEnabled = false,
+  }) : _killSwitchEnabled = killSwitchEnabled {
     final captureEvents = audioInputAdapter?.captureEvents;
     if (captureEvents != null) {
       _audioEventsSubscription = captureEvents.listen(_handleAudioCaptureEvent);
@@ -164,6 +167,10 @@ class VoiceAssistantSdk {
   /// Set to `false` in unit tests using fake engines and virtual paths.
   final bool validateModelFiles;
 
+  /// Optional watchdog monitoring load failures, rolling Voice Edit Rate, and
+  /// the remote kill-switch flag. Lifecycle is owned by the caller.
+  final RollbackWatchdog? rollbackWatchdog;
+
   final StreamController<VoiceEvent> _eventController =
       StreamController<VoiceEvent>.broadcast();
 
@@ -172,6 +179,7 @@ class VoiceAssistantSdk {
   VoiceSessionState _state = VoiceSessionState.uninitialized;
   ScreenContext? _activeContext;
   ModelBundlePaths? _resolvedModels;
+  bool _killSwitchEnabled;
   int _activeRequestId = 0;
   int? _currentProcessingRequestId;
 
@@ -186,6 +194,21 @@ class VoiceAssistantSdk {
 
   /// Resolved model bundle paths available after [initialize].
   ModelBundlePaths? get resolvedModels => _resolvedModels;
+
+  /// Whether voice capture and inference are currently disabled by the remote
+  /// kill-switch flag (either on this SDK instance or on [rollbackWatchdog]).
+  bool get killSwitchEnabled =>
+      _killSwitchEnabled || (rollbackWatchdog?.killSwitchEnabled ?? false);
+
+  /// Updates the remote kill-switch flag, disabling voice mutations gracefully
+  /// without throwing when active.
+  ///
+  /// When [rollbackWatchdog] is attached, updates its flag as well so both
+  /// views stay synchronized.
+  void setKillSwitch(bool enabled) {
+    _killSwitchEnabled = enabled;
+    rollbackWatchdog?.setKillSwitch(enabled);
+  }
 
   /// Resolves and validates local model paths and loads configured VAD/STT
   /// engines. The LLM engine is loaded lazily on first Tier-2 inference.
@@ -229,9 +252,12 @@ class VoiceAssistantSdk {
       }
 
       _setState(VoiceSessionState.ready);
-    } catch (_) {
+    } catch (error) {
       if (_state != VoiceSessionState.disposed) {
-        _setState(VoiceSessionState.error);
+        await rollbackWatchdog?.recordLoadFailure(cause: error);
+        if (_state != VoiceSessionState.disposed) {
+          _setState(VoiceSessionState.error);
+        }
       }
       rethrow;
     }
@@ -255,6 +281,10 @@ class VoiceAssistantSdk {
   /// [LlmEngine.preWarm] when the LLM weights are already loaded.
   Future<void> startPtt() async {
     _ensureReady();
+    if (killSwitchEnabled) {
+      _emitKillSwitchRejected();
+      return;
+    }
     _setState(VoiceSessionState.listening);
     _resetIdleUnloadTimer();
 
@@ -312,6 +342,13 @@ class VoiceAssistantSdk {
     }
     if (sampleRateHz <= 0) {
       throw ArgumentError.value(sampleRateHz, 'sampleRateHz', 'Must be > 0');
+    }
+    if (killSwitchEnabled) {
+      if (_state == VoiceSessionState.listening) {
+        _setState(VoiceSessionState.ready);
+      }
+      _emitKillSwitchRejected();
+      return;
     }
 
     final durationMs = (samples.length * 1000) ~/ sampleRateHz;
@@ -433,6 +470,23 @@ class VoiceAssistantSdk {
       recordedAt: timestamp,
     );
     await telemetryStore.recordDelta(delta);
+
+    final watchdog = rollbackWatchdog;
+    if (watchdog != null) {
+      final rollback = await watchdog.recordDeltaType(
+        deltaType,
+        recordedAt: timestamp,
+      );
+      if (rollback != null && rollback.reverted) {
+        final llm = llmEngine;
+        if (llm != null &&
+            llm.isLoaded &&
+            _state != VoiceSessionState.processing &&
+            _state != VoiceSessionState.disposed) {
+          await llm.unload();
+        }
+      }
+    }
   }
 
   static String _generateDeltaId(DateTime timestampUtc) {
@@ -568,7 +622,19 @@ class VoiceAssistantSdk {
         );
         return;
       }
-      await llm.load(models, config);
+      try {
+        await llm.load(models, config);
+      } catch (error) {
+        final rollback =
+            await rollbackWatchdog?.recordLoadFailure(cause: error);
+        if (isStale()) {
+          return;
+        }
+        if (rollback == null || !rollback.reverted) {
+          rethrow;
+        }
+        await llm.load(models, config);
+      }
       if (isStale()) {
         return;
       }
@@ -1151,6 +1217,16 @@ class VoiceAssistantSdk {
     }
     _state = next;
     _emit(VoiceStateChanged(state: next));
+  }
+
+  void _emitKillSwitchRejected() {
+    _emit(
+      const VoiceRejected(
+        reason: VoiceRejectionReason.outOfDomain,
+        rawTranscript: '',
+        message: 'Voice assistant is temporarily disabled by kill-switch.',
+      ),
+    );
   }
 
   void _emit(VoiceEvent event) {
