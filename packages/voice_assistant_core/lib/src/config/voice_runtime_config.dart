@@ -20,6 +20,9 @@ class VoiceRuntimeConfig {
     this.inferenceTimeout = const Duration(seconds: 8),
     this.maxContextTokens = 1024,
     this.disableThinkingMode = true,
+    this.forcedLanguage,
+    this.sttInitialPrompt,
+    this.useGpu = false,
   })  : assert(cpuThreads > 0, 'cpuThreads must be positive'),
         assert(maxContextTokens > 0, 'maxContextTokens must be positive'),
         assert(
@@ -43,6 +46,9 @@ class VoiceRuntimeConfig {
     required this.inferenceTimeout,
     required this.maxContextTokens,
     required this.disableThinkingMode,
+    required this.forcedLanguage,
+    required this.sttInitialPrompt,
+    required this.useGpu,
   });
 
   /// Compile-time constant default runtime configuration.
@@ -54,6 +60,9 @@ class VoiceRuntimeConfig {
     inferenceTimeout: Duration(seconds: 8),
     maxContextTokens: 1024,
     disableThinkingMode: true,
+    forcedLanguage: null,
+    sttInitialPrompt: null,
+    useGpu: false,
   );
 
   /// Number of CPU threads allocated to native inference (pin to performance
@@ -79,4 +88,16 @@ class VoiceRuntimeConfig {
   /// Disables hybrid thinking output (`<think>...</think>`) when compiling
   /// chat prompts for strict JSON GBNF decoding (required for Qwen3 models).
   final bool disableThinkingMode;
+
+  /// Optional ISO 639-1 language code (e.g., `tr`, `en`) forwarded to STT to
+  /// constrain transcription instead of auto-detecting.
+  final String? forcedLanguage;
+
+  /// Optional domain prompt hint for STT to bias recognition toward expected
+  /// vocabulary. `null` disables the hint.
+  final String? sttInitialPrompt;
+
+  /// Enables GPU offloading in native inference runtimes when supported.
+  /// Defaults to `false` (CPU-only safe default).
+  final bool useGpu;
 }

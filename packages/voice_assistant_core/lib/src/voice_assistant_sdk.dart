@@ -561,6 +561,7 @@ class VoiceAssistantSdk {
     final transcription = await stt.transcribe(
       speechSamples,
       sampleRateHz: sampleRateHz,
+      forcedLanguage: config.forcedLanguage,
     );
     if (isStale()) {
       return;

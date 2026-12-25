@@ -78,6 +78,7 @@ class _FakeSttEngine implements SttEngine {
   bool loaded = false;
   bool disposed = false;
   int transcribeCalls = 0;
+  String? lastForcedLanguage;
   Future<SttTranscription> Function(Int16List pcm)? onTranscribe;
 
   @override
@@ -95,6 +96,7 @@ class _FakeSttEngine implements SttEngine {
     String? forcedLanguage,
   }) async {
     transcribeCalls++;
+    lastForcedLanguage = forcedLanguage;
     final callback = onTranscribe;
     if (callback != null) {
       return callback(pcm);
@@ -299,10 +301,27 @@ void main() {
       expect(config.inferenceTimeout, equals(const Duration(seconds: 8)));
       expect(config.maxContextTokens, equals(1024));
       expect(config.disableThinkingMode, isTrue);
+      expect(config.forcedLanguage, isNull);
+      expect(config.sttInitialPrompt, isNull);
+      expect(config.useGpu, isFalse);
       expect(
         VoiceRuntimeConfig.defaults.inferenceTimeout,
         equals(const Duration(seconds: 8)),
       );
+      expect(VoiceRuntimeConfig.defaults.forcedLanguage, isNull);
+      expect(VoiceRuntimeConfig.defaults.sttInitialPrompt, isNull);
+      expect(VoiceRuntimeConfig.defaults.useGpu, isFalse);
+    });
+
+    test('accepts forcedLanguage, sttInitialPrompt, and useGpu overrides', () {
+      final config = VoiceRuntimeConfig(
+        forcedLanguage: 'tr',
+        sttInitialPrompt: 'water, coffee, tea',
+        useGpu: true,
+      );
+      expect(config.forcedLanguage, equals('tr'));
+      expect(config.sttInitialPrompt, equals('water, coffee, tea'));
+      expect(config.useGpu, isTrue);
     });
 
     test('enforces duration assertions', () {
@@ -598,6 +617,27 @@ void main() {
           config: config ?? VoiceRuntimeConfig.defaults,
           validateModelFiles: false,
         );
+
+    test('forwards config.forcedLanguage to SttEngine.transcribe', () async {
+      final defaultSdk = buildSdk();
+      addTearDown(defaultSdk.dispose);
+      await defaultSdk.initialize();
+
+      stt.lastForcedLanguage = 'sentinel';
+      await defaultSdk.feedPcm(Int16List(8000));
+      await _flushMicrotasks();
+      expect(stt.lastForcedLanguage, isNull);
+
+      final forcedSdk = buildSdk(
+        config: VoiceRuntimeConfig(forcedLanguage: 'tr'),
+      );
+      addTearDown(forcedSdk.dispose);
+      await forcedSdk.initialize();
+
+      await forcedSdk.feedPcm(Int16List(8000));
+      await _flushMicrotasks();
+      expect(stt.lastForcedLanguage, equals('tr'));
+    });
 
     test('Tier-1 fast path bypasses LLM with zero LLM calls', () async {
       final sdk = buildSdk();

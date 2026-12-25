@@ -484,6 +484,43 @@ class _CompileSession {
       minItems = rawMinItems;
     }
 
+    final rawMaxItems = schema['maxItems'];
+    int? maxItems;
+    if (rawMaxItems != null) {
+      if (rawMaxItems is! int || rawMaxItems < 0) {
+        throw SchemaCompilationException(
+          '"maxItems" must be a non-negative integer, got "$rawMaxItems".',
+          path: path,
+        );
+      }
+      if (rawMaxItems > _maxRepetitionBound) {
+        throw SchemaCompilationException(
+          '"maxItems" ($rawMaxItems) exceeds maximum supported bound '
+          '($_maxRepetitionBound).',
+          path: path,
+        );
+      }
+      if (rawMaxItems < minItems) {
+        throw SchemaCompilationException(
+          '"maxItems" ($rawMaxItems) must be >= "minItems" ($minItems).',
+          path: path,
+        );
+      }
+      maxItems = rawMaxItems;
+    }
+
+    if (maxItems == 0) {
+      // Validate the item schema in an isolated session so no unreachable item
+      // rules or unused primitives leak into the emitted grammar.
+      _CompileSession()._compileNode(
+        rawItems,
+        nameHint: '$nameHint-item',
+        path: '$path[]',
+        activeNodes: activeNodes,
+      );
+      return '${_gbnfLiteral('[')} ${_gbnfLiteral(']')}';
+    }
+
     final itemExpr = _compileNode(
       rawItems,
       nameHint: '$nameHint-item',
@@ -493,9 +530,14 @@ class _CompileSession {
     final itemRule = _defineRule('$nameHint-item', itemExpr);
 
     if (minItems == 0) {
-      return '${_gbnfLiteral('[')} '
-          '($itemRule (${_gbnfLiteral(',')} $itemRule)*)? '
-          '${_gbnfLiteral(']')}';
+      if (maxItems == null) {
+        return '${_gbnfLiteral('[')} '
+            '($itemRule (${_gbnfLiteral(',')} $itemRule)*)? '
+            '${_gbnfLiteral(']')}';
+      }
+      final tail = _buildOptionalArrayTail(itemRule, maxItems - 1);
+      final body = tail.isEmpty ? '($itemRule)?' : '($itemRule $tail)?';
+      return '${_gbnfLiteral('[')} $body ${_gbnfLiteral(']')}';
     }
 
     final parts = <String>[_gbnfLiteral('['), itemRule];
@@ -504,10 +546,28 @@ class _CompileSession {
         ..add(_gbnfLiteral(','))
         ..add(itemRule);
     }
-    parts
-      ..add('(${_gbnfLiteral(',')} $itemRule)*')
-      ..add(_gbnfLiteral(']'));
+    if (maxItems == null) {
+      parts.add('(${_gbnfLiteral(',')} $itemRule)*');
+    } else {
+      final tail = _buildOptionalArrayTail(itemRule, maxItems - minItems);
+      if (tail.isNotEmpty) {
+        parts.add(tail);
+      }
+    }
+    parts.add(_gbnfLiteral(']'));
     return parts.join(' ');
+  }
+
+  String _buildOptionalArrayTail(String itemRule, int optionalCount) {
+    if (optionalCount <= 0) {
+      return '';
+    }
+    var tail = '';
+    for (var i = 0; i < optionalCount; i++) {
+      final commaItem = '${_gbnfLiteral(',')} $itemRule';
+      tail = tail.isEmpty ? '($commaItem)?' : '($commaItem $tail)?';
+    }
+    return tail;
   }
 
   String _compileStringBody(
@@ -720,11 +780,19 @@ class _CompileSession {
     final rawItems = schema['items'];
     final itemSig =
         rawItems is Map<String, Object?> ? _formatTypeSip(rawItems) : 'unknown';
+    final bounds = <String>[];
     final minItems = schema['minItems'];
     if (minItems is int && minItems > 0) {
-      return 'array<$itemSig,min=$minItems>';
+      bounds.add('min=$minItems');
     }
-    return 'array<$itemSig>';
+    final maxItems = schema['maxItems'];
+    if (maxItems is int) {
+      bounds.add('max=$maxItems');
+    }
+    if (bounds.isEmpty) {
+      return 'array<$itemSig>';
+    }
+    return 'array<$itemSig,${bounds.join(',')}>';
   }
 
   String _formatObjectSip(Map<String, Object?> schema) {

@@ -555,6 +555,163 @@ void main() {
       _assertValidGbnf(compiled.gbnf);
     });
 
+    test('compiles array schemas with maxItems bounds and formats SIP', () {
+      const actions = <ActionSchema>[
+        ActionSchema(
+          name: 'bounded_arrays',
+          description: 'Test maxItems boundary encodings.',
+          parametersSchema: <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'empty_only': <String, Object?>{
+                'type': 'array',
+                'maxItems': 0,
+                'items': <String, Object?>{'type': 'string'},
+              },
+              'exact_two': <String, Object?>{
+                'type': 'array',
+                'minItems': 2,
+                'maxItems': 2,
+                'items': <String, Object?>{'type': 'boolean'},
+              },
+              'zero_to_three': <String, Object?>{
+                'type': 'array',
+                'maxItems': 3,
+                'items': <String, Object?>{'type': 'integer', 'minimum': 1},
+              },
+              'one_to_four': <String, Object?>{
+                'type': 'array',
+                'minItems': 1,
+                'maxItems': 4,
+                'items': <String, Object?>{'type': 'string'},
+              },
+              'up_to_limit': <String, Object?>{
+                'type': 'array',
+                'maxItems': 32,
+                'items': <String, Object?>{'type': 'boolean'},
+              },
+            },
+          },
+        ),
+      ];
+
+      final compiled = compiler.compile('max_items_screen', actions);
+
+      expect(
+        compiled.gbnf,
+        contains('bounded-arrays-empty-only ::= "[" "]"'),
+      );
+      expect(
+        compiled.gbnf,
+        isNot(contains('bounded-arrays-empty-only-item')),
+      );
+      expect(
+        compiled.gbnf,
+        contains(
+          'bounded-arrays-exact-two ::= "[" bounded-arrays-exact-two-item '
+          '"," bounded-arrays-exact-two-item "]"',
+        ),
+      );
+      expect(
+        compiled.gbnf,
+        contains(
+          'bounded-arrays-zero-to-three ::= "[" '
+          '(bounded-arrays-zero-to-three-item '
+          '("," bounded-arrays-zero-to-three-item '
+          '("," bounded-arrays-zero-to-three-item)?)?)? "]"',
+        ),
+      );
+      expect(
+        compiled.gbnf,
+        contains(
+          'bounded-arrays-one-to-four ::= "[" bounded-arrays-one-to-four-item '
+          '("," bounded-arrays-one-to-four-item '
+          '("," bounded-arrays-one-to-four-item '
+          '("," bounded-arrays-one-to-four-item)?)?)? "]"',
+        ),
+      );
+      expect(
+        compiled.systemPromptSchema,
+        contains('empty_only?:array<str,max=0>'),
+      );
+      expect(
+        compiled.systemPromptSchema,
+        contains('exact_two?:array<bool,min=2,max=2>'),
+      );
+      expect(
+        compiled.systemPromptSchema,
+        contains('zero_to_three?:array<int>=1,max=3>'),
+      );
+      expect(
+        compiled.systemPromptSchema,
+        contains('one_to_four?:array<str,min=1,max=4>'),
+      );
+      expect(
+        compiled.systemPromptSchema,
+        contains('up_to_limit?:array<bool,max=32>'),
+      );
+      _assertValidGbnf(compiled.gbnf);
+    });
+
+    test('fails fast on invalid or contradictory maxItems values', () {
+      final invalidCases = <Map<String, Object?>>[
+        <String, Object?>{
+          'type': 'array',
+          'minItems': 3,
+          'maxItems': 2,
+          'items': <String, Object?>{'type': 'string'},
+        },
+        <String, Object?>{
+          'type': 'array',
+          'maxItems': 33,
+          'items': <String, Object?>{'type': 'string'},
+        },
+        <String, Object?>{
+          'type': 'array',
+          'maxItems': -1,
+          'items': <String, Object?>{'type': 'string'},
+        },
+        <String, Object?>{
+          'type': 'array',
+          'maxItems': '4',
+          'items': <String, Object?>{'type': 'string'},
+        },
+        <String, Object?>{
+          'type': 'array',
+          'maxItems': 0,
+          'items': <String, Object?>{'type': 'number'},
+        },
+      ];
+
+      for (final arraySchema in invalidCases) {
+        expect(
+          () => compiler.compile(
+            'invalid_max_items',
+            <ActionSchema>[
+              ActionSchema(
+                name: 'bad_array',
+                description: 'Invalid maxItems array.',
+                parametersSchema: <String, Object?>{
+                  'type': 'object',
+                  'properties': <String, Object?>{
+                    'items': arraySchema,
+                  },
+                },
+              ),
+            ],
+          ),
+          throwsA(
+            isA<SchemaCompilationException>().having(
+              (SchemaCompilationException e) => e.path,
+              'path',
+              startsWith('bad_array.items'),
+            ),
+          ),
+          reason: 'Expected SchemaCompilationException for $arraySchema',
+        );
+      }
+    });
+
     test('compiles complex screen well within latency budget (< 50 ms)', () {
       final actions = List<ActionSchema>.generate(
         8,
