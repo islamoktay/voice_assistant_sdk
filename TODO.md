@@ -54,6 +54,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T03 • Added Tier1RouteMatch, Tier1IntentRouter (case-insensitive normalized regex with named captures, Levenshtein literal fuzzy matcher, Turkish/English Unicode & apostrophe normalization), and unit tests.`
 - `2026-12-25 • T04 • Added TurkishSuffixStemmer, CatalogEntry, FuzzyCatalogEntityResolver (pluggable normalizers, live updateCatalog, Levenshtein + token-prefix scoring, Turkish Unicode handling), and unit tests including 500-SKU <50ms check.`
 - `2026-12-25 • T05 • Wired full 3-stage pipeline (VAD/STT, Tier-1 fast path, lazy Tier-2 LLM with GBNF & thinking disabled), strict JSON/schema validation, nested entity resolution, host validator, idle unload watchdog, memory pressure handler, audio interruption/auto-stop events, PII-redacted telemetry helper, and integration tests.`
+- `2026-12-25 • T06 • Added 30-phrase TR/EN/code-switched benchmark corpus, stdlib Python latency/accuracy scoring harness with Turkish/English normalization, README, and unit tests.`
 
 ## Task Queue
 
@@ -161,7 +162,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_flutter && flutter test)`
   - **Commit:** `feat(core): wire full 3-stage pipeline, idle unload, and telemetry hooks`
 
-- [ ] **T06 `[SOFTWARE]` — Phase 1 Benchmark Corpus & Scoring Harness**
+- [x] **T06 `[SOFTWARE]` — Phase 1 Benchmark Corpus & Scoring Harness**
   - **Depends on:** `T00`
   - **Files:**
     - Create `benchmarks/hardware_poc/README.md`

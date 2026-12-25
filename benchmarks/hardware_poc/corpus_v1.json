@@ -1,0 +1,537 @@
+[
+  {
+    "id": "tr_01",
+    "language": "tr",
+    "category": "navigation",
+    "short_clip": true,
+    "approx_duration_s": 1.3,
+    "transcript": "Stok ekranını aç",
+    "screen_id": "home",
+    "expected_tool": "navigate",
+    "expected_args": {
+      "target": "inventory"
+    }
+  },
+  {
+    "id": "tr_02",
+    "language": "tr",
+    "category": "navigation",
+    "short_clip": true,
+    "approx_duration_s": 1.2,
+    "transcript": "22F koltuğuna git",
+    "screen_id": "home",
+    "expected_tool": "navigate",
+    "expected_args": {
+      "target": "seat_map",
+      "seat": "22F"
+    }
+  },
+  {
+    "id": "tr_03",
+    "language": "tr",
+    "category": "stock",
+    "short_clip": true,
+    "approx_duration_s": 1.8,
+    "transcript": "İki tane kahve düş",
+    "screen_id": "inventory",
+    "expected_tool": "adjust_stock",
+    "expected_args": {
+      "item_name": "kahve",
+      "delta": -2
+    }
+  },
+  {
+    "id": "tr_04",
+    "language": "tr",
+    "category": "stock",
+    "short_clip": false,
+    "approx_duration_s": 2.6,
+    "transcript": "Küçük su stoğuna on adet ekle",
+    "screen_id": "inventory",
+    "expected_tool": "adjust_stock",
+    "expected_args": {
+      "item_name": "küçük su",
+      "delta": 10
+    }
+  },
+  {
+    "id": "tr_05",
+    "language": "tr",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 3.0,
+    "transcript": "14A'ya iki çay ve bir tost ver",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "14A",
+          "items": [
+            {
+              "item_name": "çay",
+              "quantity": 2
+            },
+            {
+              "item_name": "tost",
+              "quantity": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "tr_06",
+    "language": "tr",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 4.2,
+    "transcript": "18C'ye bir Türk kahvesi, 19A'ya iki portakal suyu",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "18C",
+          "items": [
+            {
+              "item_name": "Türk kahvesi",
+              "quantity": 1
+            }
+          ]
+        },
+        {
+          "seat": "19A",
+          "items": [
+            {
+              "item_name": "portakal suyu",
+              "quantity": 2
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "tr_07",
+    "language": "tr",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 2.3,
+    "transcript": "22F'ye bir battaniye getir",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "22F",
+          "items": [
+            {
+              "item_name": "battaniye",
+              "quantity": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "tr_08",
+    "language": "tr",
+    "category": "form_field",
+    "short_clip": false,
+    "approx_duration_s": 2.8,
+    "transcript": "Ön mutfak fırın arızası kaydet",
+    "screen_id": "cabin_log",
+    "expected_tool": "fill_form_field",
+    "expected_args": {
+      "location": "GALLEY_FWD",
+      "field": "issue",
+      "value": "fırın arızası"
+    }
+  },
+  {
+    "id": "tr_09",
+    "language": "tr",
+    "category": "form_field",
+    "short_clip": false,
+    "approx_duration_s": 2.9,
+    "transcript": "Sol ikinci tuvalette sabun bitti",
+    "screen_id": "cabin_log",
+    "expected_tool": "fill_form_field",
+    "expected_args": {
+      "location": "LAV_2L",
+      "field": "issue",
+      "value": "sabun bitti"
+    }
+  },
+  {
+    "id": "tr_10",
+    "language": "tr",
+    "category": "out_of_domain",
+    "short_clip": false,
+    "approx_duration_s": 2.7,
+    "transcript": "Yarın İstanbul'da hava nasıl olacak?",
+    "screen_id": "home",
+    "expected_tool": "reject_action",
+    "expected_args": {}
+  },
+  {
+    "id": "en_01",
+    "language": "en",
+    "category": "navigation",
+    "short_clip": true,
+    "approx_duration_s": 1.2,
+    "transcript": "Open inventory",
+    "screen_id": "home",
+    "expected_tool": "navigate",
+    "expected_args": {
+      "target": "inventory"
+    }
+  },
+  {
+    "id": "en_02",
+    "language": "en",
+    "category": "navigation",
+    "short_clip": true,
+    "approx_duration_s": 1.3,
+    "transcript": "Go to seat 22F",
+    "screen_id": "home",
+    "expected_tool": "navigate",
+    "expected_args": {
+      "target": "seat_map",
+      "seat": "22F"
+    }
+  },
+  {
+    "id": "en_03",
+    "language": "en",
+    "category": "stock",
+    "short_clip": true,
+    "approx_duration_s": 1.7,
+    "transcript": "Remove three waters",
+    "screen_id": "inventory",
+    "expected_tool": "adjust_stock",
+    "expected_args": {
+      "item_name": "water",
+      "delta": -3
+    }
+  },
+  {
+    "id": "en_04",
+    "language": "en",
+    "category": "stock",
+    "short_clip": false,
+    "approx_duration_s": 2.4,
+    "transcript": "Add five blankets to stock",
+    "screen_id": "inventory",
+    "expected_tool": "adjust_stock",
+    "expected_args": {
+      "item_name": "blanket",
+      "delta": 5
+    }
+  },
+  {
+    "id": "en_05",
+    "language": "en",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 3.2,
+    "transcript": "One coffee and two cookies for seat 14A",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "14A",
+          "items": [
+            {
+              "item_name": "coffee",
+              "quantity": 1
+            },
+            {
+              "item_name": "cookie",
+              "quantity": 2
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "en_06",
+    "language": "en",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 4.0,
+    "transcript": "Two orange juices for 18C and one tea for 22F",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "18C",
+          "items": [
+            {
+              "item_name": "orange juice",
+              "quantity": 2
+            }
+          ]
+        },
+        {
+          "seat": "22F",
+          "items": [
+            {
+              "item_name": "tea",
+              "quantity": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "en_07",
+    "language": "en",
+    "category": "form_field",
+    "short_clip": false,
+    "approx_duration_s": 3.1,
+    "transcript": "Log coffee maker leak in GALLEY_FWD",
+    "screen_id": "cabin_log",
+    "expected_tool": "fill_form_field",
+    "expected_args": {
+      "location": "GALLEY_FWD",
+      "field": "issue",
+      "value": "coffee maker leak"
+    }
+  },
+  {
+    "id": "en_08",
+    "language": "en",
+    "category": "form_field",
+    "short_clip": false,
+    "approx_duration_s": 3.0,
+    "transcript": "Report low paper towels at LAV_2L",
+    "screen_id": "cabin_log",
+    "expected_tool": "fill_form_field",
+    "expected_args": {
+      "location": "LAV_2L",
+      "field": "issue",
+      "value": "low paper towels"
+    }
+  },
+  {
+    "id": "en_09",
+    "language": "en",
+    "category": "form_field",
+    "short_clip": false,
+    "approx_duration_s": 3.3,
+    "transcript": "Mark latch inspection passed at DOOR_1R",
+    "screen_id": "cabin_log",
+    "expected_tool": "fill_form_field",
+    "expected_args": {
+      "location": "DOOR_1R",
+      "field": "status",
+      "value": "inspection passed"
+    }
+  },
+  {
+    "id": "en_10",
+    "language": "en",
+    "category": "out_of_domain",
+    "short_clip": false,
+    "approx_duration_s": 2.4,
+    "transcript": "Tell me a joke about airplanes",
+    "screen_id": "home",
+    "expected_tool": "reject_action",
+    "expected_args": {}
+  },
+  {
+    "id": "cs_01",
+    "language": "code_switched",
+    "category": "navigation",
+    "short_clip": true,
+    "approx_duration_s": 1.4,
+    "transcript": "Inventory screen'i aç",
+    "screen_id": "home",
+    "expected_tool": "navigate",
+    "expected_args": {
+      "target": "inventory"
+    }
+  },
+  {
+    "id": "cs_02",
+    "language": "code_switched",
+    "category": "navigation",
+    "short_clip": true,
+    "approx_duration_s": 1.5,
+    "transcript": "Seat 18C'ye jump yap",
+    "screen_id": "home",
+    "expected_tool": "navigate",
+    "expected_args": {
+      "target": "seat_map",
+      "seat": "18C"
+    }
+  },
+  {
+    "id": "cs_03",
+    "language": "code_switched",
+    "category": "stock",
+    "short_clip": true,
+    "approx_duration_s": 1.8,
+    "transcript": "Cola stock'tan iki drop et",
+    "screen_id": "inventory",
+    "expected_tool": "adjust_stock",
+    "expected_args": {
+      "item_name": "cola",
+      "delta": -2
+    }
+  },
+  {
+    "id": "cs_04",
+    "language": "code_switched",
+    "category": "stock",
+    "short_clip": false,
+    "approx_duration_s": 2.5,
+    "transcript": "Perfume stock'a dört add yap",
+    "screen_id": "inventory",
+    "expected_tool": "adjust_stock",
+    "expected_args": {
+      "item_name": "perfume",
+      "delta": 4
+    }
+  },
+  {
+    "id": "cs_05",
+    "language": "code_switched",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 3.5,
+    "transcript": "Seat 14A'ya bir cappuccino ve iki croissant order et",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "14A",
+          "items": [
+            {
+              "item_name": "cappuccino",
+              "quantity": 1
+            },
+            {
+              "item_name": "croissant",
+              "quantity": 2
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "cs_06",
+    "language": "code_switched",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 4.3,
+    "transcript": "14A'ya one sparkling water, 18C'ye iki sıcak chocolate",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "14A",
+          "items": [
+            {
+              "item_name": "sparkling water",
+              "quantity": 1
+            }
+          ]
+        },
+        {
+          "seat": "18C",
+          "items": [
+            {
+              "item_name": "sıcak chocolate",
+              "quantity": 2
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "cs_07",
+    "language": "code_switched",
+    "category": "order",
+    "short_clip": false,
+    "approx_duration_s": 4.4,
+    "transcript": "22F için two headset, 23A için bir pillow add et",
+    "screen_id": "order",
+    "expected_tool": "create_order",
+    "expected_args": {
+      "orders": [
+        {
+          "seat": "22F",
+          "items": [
+            {
+              "item_name": "headset",
+              "quantity": 2
+            }
+          ]
+        },
+        {
+          "seat": "23A",
+          "items": [
+            {
+              "item_name": "pillow",
+              "quantity": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "cs_08",
+    "language": "code_switched",
+    "category": "form_field",
+    "short_clip": false,
+    "approx_duration_s": 2.9,
+    "transcript": "GALLEY_FWD için heater fault log'la",
+    "screen_id": "cabin_log",
+    "expected_tool": "fill_form_field",
+    "expected_args": {
+      "location": "GALLEY_FWD",
+      "field": "issue",
+      "value": "heater fault"
+    }
+  },
+  {
+    "id": "cs_09",
+    "language": "code_switched",
+    "category": "form_field",
+    "short_clip": false,
+    "approx_duration_s": 2.9,
+    "transcript": "LAV_2L'de sink clogged issue'su gir",
+    "screen_id": "cabin_log",
+    "expected_tool": "fill_form_field",
+    "expected_args": {
+      "location": "LAV_2L",
+      "field": "issue",
+      "value": "sink clogged"
+    }
+  },
+  {
+    "id": "cs_10",
+    "language": "code_switched",
+    "category": "out_of_domain",
+    "short_clip": false,
+    "approx_duration_s": 2.8,
+    "transcript": "Benim için Spotify'dan relaxing music çal",
+    "screen_id": "home",
+    "expected_tool": "reject_action",
+    "expected_args": {}
+  }
+]
