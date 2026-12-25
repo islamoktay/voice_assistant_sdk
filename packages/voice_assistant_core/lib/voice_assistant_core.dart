@@ -14,5 +14,7 @@ export 'src/engines/stt_engine.dart';
 export 'src/engines/vad_engine.dart';
 export 'src/events/voice_event.dart';
 export 'src/grammar/schema_gbnf_compiler.dart';
+export 'src/normalizers/fuzzy_catalog_entity_resolver.dart';
+export 'src/normalizers/turkish_suffix_stemmer.dart';
 export 'src/routing/tier1_intent_router.dart';
 export 'src/voice_assistant_sdk.dart';

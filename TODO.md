@@ -52,6 +52,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T01 • Added VadEngine, SttEngine, LlmEngine interfaces and Qwen3 PromptTemplateFormatter.`
 - `2026-12-25 • T02 • Added CompiledScreenGrammar, SchemaGbnfCompiler (JSON Schema subset + SIP builder + regex-to-GBNF + reject_action fallback), and unit tests.`
 - `2026-12-25 • T03 • Added Tier1RouteMatch, Tier1IntentRouter (case-insensitive normalized regex with named captures, Levenshtein literal fuzzy matcher, Turkish/English Unicode & apostrophe normalization), and unit tests.`
+- `2026-12-25 • T04 • Added TurkishSuffixStemmer, CatalogEntry, FuzzyCatalogEntityResolver (pluggable normalizers, live updateCatalog, Levenshtein + token-prefix scoring, Turkish Unicode handling), and unit tests including 500-SKU <50ms check.`
 
 ## Task Queue
 
@@ -112,7 +113,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_core && dart test)`
   - **Commit:** `feat(core): implement Tier1IntentRouter fast-path matcher`
 
-- [ ] **T04 `[SOFTWARE]` — Built-In `TurkishSuffixStemmer` & `FuzzyCatalogEntityResolver`**
+- [x] **T04 `[SOFTWARE]` — Built-In `TurkishSuffixStemmer` & `FuzzyCatalogEntityResolver`**
   - **Depends on:** `T00`
   - **Files:**
     - Create `packages/voice_assistant_core/lib/src/normalizers/turkish_suffix_stemmer.dart`
