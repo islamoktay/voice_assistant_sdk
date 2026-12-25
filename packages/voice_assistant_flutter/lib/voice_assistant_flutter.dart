@@ -6,4 +6,7 @@ export 'package:voice_assistant_core/voice_assistant_core.dart';
 export 'src/audio/platform_audio_input_adapter.dart';
 export 'src/hardware/ptt_hardware_trigger.dart';
 export 'src/voice_assistant_controller.dart';
+export 'src/widgets/glance_and_tap_draft_sheet.dart';
+export 'src/widgets/low_confidence_quick_pick_chips.dart';
 export 'src/widgets/push_to_talk_button.dart';
+export 'src/widgets/voice_rejected_retry_bar.dart';

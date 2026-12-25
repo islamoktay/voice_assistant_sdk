@@ -57,6 +57,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T06 • Added 30-phrase TR/EN/code-switched benchmark corpus, stdlib Python latency/accuracy scoring harness with Turkish/English normalization, README, and unit tests.`
 - `2026-12-25 • T11 • Added PlatformAudioInputAdapter (16 kHz mono PCM, max-duration haptic auto-stop, <300ms tap discard, BT>wired>built-in routing fallback, audio-focus interruption abort, AGC/clipping guard), wired WidgetsBindingObserver memory pressure forwarding in VoiceAssistantController, and added unit/widget tests.`
 - `2026-12-25 • T12 • Added opt-in PttHardwareTrigger, PttHardwareEvent, PttHardwareEventSource, EventChannelPttHardwareEventSource (Android Active Key / Bluetooth headset PTT with repeat debouncing and cross-source hold protection), handleKeyEvent adapter, and unit tests.`
+- `2026-12-25 • T13 • Added GlanceAndTapDraftSheet, LowConfidenceQuickPickChips, and VoiceRejectedRetryBar HITL widgets with accessibility semantics, exports, and widget tests.`
 
 ## Task Queue
 
@@ -292,7 +293,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_flutter && flutter test)`
   - **Commit:** `feat(flutter): add hardware Active Key and headset PTT trigger adapter`
 
-- [ ] **T13 `[SOFTWARE]` — Flutter Human-in-the-Loop UI Kit**
+- [x] **T13 `[SOFTWARE]` — Flutter Human-in-the-Loop UI Kit**
   - **Depends on:** `T00`
   - **Files:**
     - Create `packages/voice_assistant_flutter/lib/src/widgets/glance_and_tap_draft_sheet.dart`
