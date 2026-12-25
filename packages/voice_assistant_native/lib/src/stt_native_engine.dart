@@ -631,6 +631,7 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
 
   Pointer<WhisperContext> _context = nullptr;
   int _cpuThreads = VoiceRuntimeConfig.defaults.cpuThreads;
+  String? _initialPrompt;
   bool _disposed = false;
 
   @override
@@ -658,7 +659,7 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
     final pathPtr = modelPath.toNativeUtf8();
     try {
       final ctxParams = _contextDefaultParams();
-      ctxParams.useGpu = false;
+      ctxParams.useGpu = config.useGpu;
       ctxParams.flashAttn = false;
 
       _context = _initFromFileWithParams(pathPtr, ctxParams);
@@ -670,6 +671,7 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
         );
       }
       _cpuThreads = config.cpuThreads;
+      _initialPrompt = config.sttInitialPrompt?.trim();
     } finally {
       calloc.free(pathPtr);
     }
@@ -718,6 +720,7 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
     final floatSamples = convertPcm16ToFloat32(pcm);
     final samplesPtr = calloc<Float>(floatSamples.length);
     Pointer<Utf8> langPtr = nullptr;
+    Pointer<Utf8> initialPromptPtr = nullptr;
     Pointer<WhisperFullParams> heapParamsPtr = nullptr;
 
     try {
@@ -747,6 +750,11 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
       params.printRealtime = false;
       params.printTimestamps = false;
       params.language = langPtr;
+      final promptHint = _initialPrompt;
+      if (promptHint != null && promptHint.isNotEmpty) {
+        initialPromptPtr = promptHint.toNativeUtf8();
+        params.initialPrompt = initialPromptPtr;
+      }
       // In whisper.cpp, setting detect_language = true stops right after
       // language identification without decoding text. Passing language="auto"
       // with detect_language = false performs auto-detection AND transcription.
@@ -840,6 +848,9 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
       if (heapParamsPtr != nullptr) {
         _freeParams?.call(heapParamsPtr);
       }
+      if (initialPromptPtr != nullptr) {
+        calloc.free(initialPromptPtr);
+      }
       if (langPtr != nullptr) {
         calloc.free(langPtr);
       }
@@ -853,6 +864,7 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
       _free(_context);
       _context = nullptr;
     }
+    _initialPrompt = null;
   }
 
   @override

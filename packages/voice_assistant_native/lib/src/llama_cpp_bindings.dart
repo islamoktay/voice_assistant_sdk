@@ -860,7 +860,7 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
     final modelPathPtr = paths.llmModelPath.toNativeUtf8();
     try {
       final modelParams = _modelDefaultParams();
-      modelParams.nGpuLayers = 0;
+      modelParams.nGpuLayers = config.useGpu ? -1 : 0;
       // LLAMA_LOAD_MODE_MMAP = 1 (memory-map stock GGUF weights without mlock).
       modelParams.loadMode = 1;
 

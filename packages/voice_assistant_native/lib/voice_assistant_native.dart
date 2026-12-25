@@ -11,6 +11,7 @@ export 'src/llama_cpp_bindings.dart'
         createLlamaCppNativeDriver;
 export 'src/llama_cpp_llm_engine.dart'
     show LlamaCppLlmEngine, NativeRuntimeDiagnostics;
+export 'src/native_engine_bundle.dart' show NativeEngineBundle;
 export 'src/native_worker_isolate.dart'
     show
         NativeDriverFactory,

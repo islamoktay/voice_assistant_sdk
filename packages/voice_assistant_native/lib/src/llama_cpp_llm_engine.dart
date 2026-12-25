@@ -41,14 +41,19 @@ class LlamaCppLlmEngine implements LlmEngine {
   /// Supply [libraryPath] to override the default platform dynamic library
   /// resolution (`libllama.dylib`, `libllama.so`, or `DynamicLibrary.process()`
   /// on iOS). Supply [driverFactory] in tests to run a fake driver inside the
-  /// real background worker isolate.
+  /// real background worker isolate. Supply [worker] to share a single
+  /// [NativeWorkerIsolate] across LLM, STT, and VAD; when provided, [dispose]
+  /// unloads the LLM driver instead of disposing the shared worker.
   LlamaCppLlmEngine({
     this.libraryPath,
     NativeDriverFactory driverFactory = createLlamaCppNativeDriver,
+    NativeWorkerIsolate? worker,
     this.validateModelFiles = true,
     Duration? inferenceTimeoutOverride,
     PosixPageCacheHelper pageCacheHelper = const PosixPageCacheHelper(),
   })  : _driverFactory = driverFactory,
+        _externalWorker = worker,
+        _ownsWorker = worker == null,
         _inferenceTimeoutOverride = inferenceTimeoutOverride,
         _pageCacheHelper = pageCacheHelper;
 
@@ -60,6 +65,8 @@ class LlamaCppLlmEngine implements LlmEngine {
   final bool validateModelFiles;
 
   final NativeDriverFactory _driverFactory;
+  final NativeWorkerIsolate? _externalWorker;
+  final bool _ownsWorker;
   final Duration? _inferenceTimeoutOverride;
   final PosixPageCacheHelper _pageCacheHelper;
 
@@ -99,7 +106,11 @@ class LlamaCppLlmEngine implements LlmEngine {
     final worker = await _ensureWorker();
     await worker.load(paths, config);
     if (_isDisposed) {
-      await worker.dispose();
+      if (_ownsWorker) {
+        await worker.dispose();
+      } else {
+        await worker.unload();
+      }
       return;
     }
 
@@ -112,7 +123,7 @@ class LlamaCppLlmEngine implements LlmEngine {
     if (!isLoaded) {
       return;
     }
-    final worker = _worker;
+    final worker = _worker ?? _externalWorker;
     if (worker == null || worker.isDisposed) {
       return;
     }
@@ -127,7 +138,7 @@ class LlamaCppLlmEngine implements LlmEngine {
   /// parser inside the worker isolate.
   Future<bool> validateGrammar(String grammarGbnf) async {
     _ensureNotDisposed();
-    final worker = _worker;
+    final worker = _worker ?? _externalWorker;
     if (!isLoaded || worker == null || worker.isDisposed) {
       throw const NativeEngineException(
         code: NativeEngineErrorCode.notLoaded,
@@ -140,7 +151,7 @@ class LlamaCppLlmEngine implements LlmEngine {
   @override
   Future<LlmGenerationResult> generate(LlmGenerationRequest request) async {
     _ensureNotDisposed();
-    final worker = _worker;
+    final worker = _worker ?? _externalWorker;
     if (!isLoaded || worker == null || worker.isDisposed) {
       throw const NativeEngineException(
         code: NativeEngineErrorCode.notLoaded,
@@ -178,13 +189,13 @@ class LlamaCppLlmEngine implements LlmEngine {
 
   /// Requests cooperative cancellation of any in-flight [generate] call.
   void cancelActiveGeneration() {
-    _worker?.requestAbort();
+    (_worker ?? _externalWorker)?.requestAbort();
   }
 
   @override
   Future<void> unload() async {
     _isLoaded = false;
-    final worker = _worker;
+    final worker = _worker ?? _externalWorker;
     if (worker == null || worker.isDisposed) {
       return;
     }
@@ -198,14 +209,31 @@ class LlamaCppLlmEngine implements LlmEngine {
     }
     _isDisposed = true;
     _isLoaded = false;
-    final worker = _worker;
+    final worker = _worker ?? _externalWorker;
     _worker = null;
-    if (worker != null) {
+    if (worker == null || worker.isDisposed) {
+      return;
+    }
+    if (_ownsWorker) {
       await worker.dispose();
+    } else {
+      await worker.unload();
     }
   }
 
   Future<NativeWorkerIsolate> _ensureWorker() async {
+    final external = _externalWorker;
+    if (external != null) {
+      if (external.isDisposed) {
+        throw const NativeEngineException(
+          code: NativeEngineErrorCode.disposed,
+          message: 'Shared NativeWorkerIsolate has already been disposed.',
+        );
+      }
+      _worker = external;
+      return external;
+    }
+
     final existing = _worker;
     if (existing != null && !existing.isDisposed) {
       return existing;

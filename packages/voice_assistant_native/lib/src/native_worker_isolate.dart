@@ -279,6 +279,9 @@ final class LoadLlmRequest extends WorkerRequest {
     required this.minUtteranceMs,
     required this.inferenceTimeoutMs,
     required this.disableThinkingMode,
+    this.forcedLanguage,
+    this.sttInitialPrompt,
+    this.useGpu = false,
   });
 
   final String sttModelPath;
@@ -292,6 +295,9 @@ final class LoadLlmRequest extends WorkerRequest {
   final int minUtteranceMs;
   final int inferenceTimeoutMs;
   final bool disableThinkingMode;
+  final String? forcedLanguage;
+  final String? sttInitialPrompt;
+  final bool useGpu;
 }
 
 final class PreWarmLlmRequest extends WorkerRequest {
@@ -337,6 +343,9 @@ final class LoadSttRequest extends WorkerRequest {
     required this.minUtteranceMs,
     required this.inferenceTimeoutMs,
     required this.disableThinkingMode,
+    this.forcedLanguage,
+    this.sttInitialPrompt,
+    this.useGpu = false,
   });
 
   final String modelPath;
@@ -347,6 +356,9 @@ final class LoadSttRequest extends WorkerRequest {
   final int minUtteranceMs;
   final int inferenceTimeoutMs;
   final bool disableThinkingMode;
+  final String? forcedLanguage;
+  final String? sttInitialPrompt;
+  final bool useGpu;
 }
 
 final class TranscribeSttRequest extends WorkerRequest {
@@ -645,6 +657,9 @@ class NativeWorkerIsolate {
         minUtteranceMs: config.minUtteranceDuration.inMilliseconds,
         inferenceTimeoutMs: config.inferenceTimeout.inMilliseconds,
         disableThinkingMode: config.disableThinkingMode,
+        forcedLanguage: config.forcedLanguage,
+        sttInitialPrompt: config.sttInitialPrompt,
+        useGpu: config.useGpu,
       ),
     );
   }
@@ -719,6 +734,9 @@ class NativeWorkerIsolate {
         minUtteranceMs: config.minUtteranceDuration.inMilliseconds,
         inferenceTimeoutMs: config.inferenceTimeout.inMilliseconds,
         disableThinkingMode: config.disableThinkingMode,
+        forcedLanguage: config.forcedLanguage,
+        sttInitialPrompt: config.sttInitialPrompt,
+        useGpu: config.useGpu,
       ),
     );
   }
@@ -1155,6 +1173,9 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
               inferenceTimeout:
                   Duration(milliseconds: rawMessage.inferenceTimeoutMs),
               disableThinkingMode: rawMessage.disableThinkingMode,
+              forcedLanguage: rawMessage.forcedLanguage,
+              sttInitialPrompt: rawMessage.sttInitialPrompt,
+              useGpu: rawMessage.useGpu,
             ),
           );
           init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
@@ -1220,6 +1241,9 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
               inferenceTimeout:
                   Duration(milliseconds: rawMessage.inferenceTimeoutMs),
               disableThinkingMode: rawMessage.disableThinkingMode,
+              forcedLanguage: rawMessage.forcedLanguage,
+              sttInitialPrompt: rawMessage.sttInitialPrompt,
+              useGpu: rawMessage.useGpu,
             ),
           );
           init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
