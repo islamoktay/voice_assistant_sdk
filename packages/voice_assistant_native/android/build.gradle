@@ -36,6 +36,9 @@ android {
                 if (project.hasProperty('llamaCppDir')) {
                     arguments "-DLLAMA_CPP_DIR=${project.property('llamaCppDir')}"
                 }
+                if (project.hasProperty('whisperCppDir')) {
+                    arguments "-DWHISPER_CPP_DIR=${project.property('whisperCppDir')}"
+                }
             }
         }
     }

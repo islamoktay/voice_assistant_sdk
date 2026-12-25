@@ -88,7 +88,8 @@ errors: list[str] = []
 
 def check_package(
     pkg_dir: pathlib.Path,
-    forbid_flutter: bool,
+    forbid_flutter_dep: bool,
+    forbid_flutter_imports: bool,
     forbid_state_mgmt: bool,
     forbid_airline: bool,
 ) -> None:
@@ -98,7 +99,7 @@ def check_package(
         return
 
     pubspec_text = pubspec.read_text(encoding="utf-8")
-    if forbid_flutter and flutter_dep.search(pubspec_text):
+    if forbid_flutter_dep and flutter_dep.search(pubspec_text):
         errors.append(f"{pubspec}: forbidden Flutter dependency")
     if forbid_state_mgmt and state_mgmt_deps.search(pubspec_text):
         errors.append(f"{pubspec}: forbidden BLoC/Riverpod dependency")
@@ -110,7 +111,7 @@ def check_package(
 
     for dart_file in sorted(lib_dir.rglob("*.dart")):
         code = strip_comment_lines(dart_file.read_text(encoding="utf-8"))
-        if forbid_flutter:
+        if forbid_flutter_imports:
             for pat in flutter_imports:
                 if re.search(pat, code):
                     errors.append(f"{dart_file}: forbidden Flutter import ({pat})")
@@ -128,19 +129,22 @@ def check_package(
 
 check_package(
     root / "packages/voice_assistant_core",
-    forbid_flutter=True,
+    forbid_flutter_dep=True,
+    forbid_flutter_imports=True,
     forbid_state_mgmt=True,
     forbid_airline=True,
 )
 check_package(
     root / "packages/voice_assistant_flutter",
-    forbid_flutter=False,
+    forbid_flutter_dep=False,
+    forbid_flutter_imports=False,
     forbid_state_mgmt=True,
     forbid_airline=True,
 )
 check_package(
     root / "packages/voice_assistant_native",
-    forbid_flutter=True,
+    forbid_flutter_dep=False,
+    forbid_flutter_imports=True,
     forbid_state_mgmt=True,
     forbid_airline=True,
 )
@@ -165,7 +169,7 @@ dart analyze --fatal-infos packages/
 step "5/6 Running Dart & Flutter package and example tests"
 (cd packages/voice_assistant_core && dart test)
 (cd packages/voice_assistant_flutter && flutter test)
-(cd packages/voice_assistant_native && dart test)
+(cd packages/voice_assistant_native && flutter test)
 (cd examples/airline_crew_demo && flutter pub get && dart analyze --fatal-infos && flutter test)
 
 step "6/6 Running Python benchmark & ML pipeline checks"

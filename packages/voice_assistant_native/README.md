@@ -20,6 +20,13 @@ Dart FFI bindings and background `Isolate` worker wrapping unmodified stock
   multi-byte Turkish characters (`ğ`, `ş`, `ı`, `İ`, `ö`, `ü`, `ç`) split
   across BPE tokens round-trip cleanly.
 
+## Flutter FFI Plugin Registration
+
+`voice_assistant_native` is registered in `pubspec.yaml` as a Flutter FFI plugin
+(`ffiPlugin: true` for Android and iOS) so host Flutter apps automatically wire
+Gradle/CMake and CocoaPods native build configs. All code under `lib/` remains
+pure Dart FFI with zero `package:flutter/` or `dart:ui` imports.
+
 ## Android 15+ 16 KB ELF Alignment
 
 `android/build.gradle` and `android/CMakeLists.txt` configure:
@@ -31,7 +38,42 @@ Dart FFI bindings and background `Isolate` worker wrapping unmodified stock
 - Runtime page-size inspection via `sysconf(_SC_PAGESIZE)` in both
   `src/page_size_check.c` and `PosixPageCacheHelper.runtimePageSizeBytes()`
 
-Pass `-PllamaCppDir=/path/to/stock/llama.cpp` when building Android binaries.
+Pass stock upstream source paths via Gradle properties when building Android
+artifacts:
+
+```bash
+# Build with llama.cpp
+flutter build apk -PllamaCppDir=/path/to/stock/llama.cpp
+
+# Build with whisper.cpp
+flutter build apk -PwhisperCppDir=/path/to/stock/whisper.cpp
+```
+
+> **Unified `ggml` note:** Stock `llama.cpp` and `whisper.cpp` each bundle
+> their own `ggml` subdirectory. Passing both `-PllamaCppDir` and
+> `-PwhisperCppDir` into the same CMake configure can trigger duplicate `ggml`
+> targets unless you build against a unified/external `ggml` or package one
+> runtime as a prebuilt 16 KB-aligned `.so`.
+
+## iOS CocoaPods Build
+
+`ios/voice_assistant_native.podspec` compiles `src/page_size_check.c` and
+optionally vendors prebuilt stock xcframeworks when supplied at `pod install`
+time:
+
+```bash
+VOICE_ASSISTANT_LLAMA_CPP_DIR=/path/to/stock/llama.cpp \
+VOICE_ASSISTANT_WHISPER_CPP_DIR=/path/to/stock/whisper.cpp \
+pod install
+```
+
+Expected artifact paths relative to those directories:
+
+- `$VOICE_ASSISTANT_LLAMA_CPP_DIR/build-apple/llama.xcframework`
+- `$VOICE_ASSISTANT_WHISPER_CPP_DIR/build-apple/whisper.xcframework`
+
+Neither model weights nor precompiled `.xcframework` / `.so` binaries are
+committed to git.
 
 ## Provisional Defaults (Pending T07 Hardware Gate)
 
