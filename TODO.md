@@ -65,6 +65,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T09 • Extended NativeWorkerIsolate for lazy multi-driver STT/VAD/LLM hosting with shared C-heap abort flag; added provisional pre-T07 stock whisper.cpp SttNativeEngine (task='transcribe' enforced) and SileroVadEngine with opt-in CabinNoiseSuppressor toggle, unit/mock tests, and opt-in smoke tests.`
 - `2026-12-25 • T10 • Added ml/lora_pipeline with pure-stdlib TR/EN/CS synthetic ChatML dataset generator (thinking disabled, simulated STT noise), Unsloth/PEFT train_lora.py (--rank {8,16}, --merge), eval_gguf.py against corpus_v1.json, README, and unit tests.`
 - `2026-12-25 • T14b • Wired voice_assistant_native (LlamaCppLlmEngine, SttNativeEngine, SileroVadEngine) behind VoiceEngineProfile toggle with FileSystemModelProvider, NativeModelConfig validation, graceful demo fallback banner, and unit/widget tests in airline_crew_demo.`
+- `2026-12-25 • T17 • Added executable scripts/verify_workspace.sh, docs/QUICKSTART.md, and docs/PILOT_CHECKLIST.md; verified boundaries, formatting, strict analysis, Dart/Flutter tests, and Python checks.`
 
 ## Task Queue
 
@@ -378,7 +379,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_core && dart test)`
   - **Commit:** `feat(core): add SHA-256 atomic OTA updater, rollback watchdog, and kill-switch`
 
-- [ ] **T17 `[SOFTWARE]` — Local Boundary Check, Quickstart & Demo Readiness**
+- [x] **T17 `[SOFTWARE]` — Local Boundary Check, Quickstart & Demo Readiness**
   - **Depends on:** `T08`, `T09`, `T13`, `T14b`, `T15`, `T16`
   - **Files:**
     - Create `scripts/verify_workspace.sh`
