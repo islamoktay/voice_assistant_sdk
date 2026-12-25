@@ -1,5 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:meta/meta.dart';
 
 import 'config/voice_runtime_config.dart';
 import 'contracts/action_registry.dart';
@@ -8,12 +12,75 @@ import 'contracts/entity_resolver.dart';
 import 'contracts/model_provider.dart';
 import 'contracts/pii_redactor.dart';
 import 'contracts/telemetry_store.dart';
+import 'engines/llm_engine.dart';
+import 'engines/prompt_template_formatter.dart';
+import 'engines/stt_engine.dart';
+import 'engines/vad_engine.dart';
 import 'events/voice_event.dart';
+import 'grammar/schema_gbnf_compiler.dart';
+import 'routing/tier1_intent_router.dart';
 
-/// Headless orchestrator for the offline-first voice assistant pipeline.
-///
-/// Native STT (`sherpa_onnx` / `whisper.cpp`) and LLM (`llama.cpp`) FFI
-/// drivers will be wired into this class following Phase 1 hardware gating.
+/// Outcome returned by a host [ActionValidator] before emitting a draft.
+@immutable
+sealed class ActionValidationResult {
+  /// Creates an [ActionValidationResult].
+  const ActionValidationResult();
+
+  /// Permits the draft, optionally attaching non-fatal [warnings].
+  const factory ActionValidationResult.allow({List<String> warnings}) =
+      ActionValidationAllowed;
+
+  /// Rejects the draft with [reason] and an optional diagnostic [message].
+  const factory ActionValidationResult.reject({
+    VoiceRejectionReason reason,
+    String? message,
+  }) = ActionValidationRejected;
+}
+
+/// Validation outcome permitting a draft, optionally with [warnings].
+@immutable
+final class ActionValidationAllowed extends ActionValidationResult {
+  /// Creates an [ActionValidationAllowed] result.
+  const ActionValidationAllowed({this.warnings = const <String>[]});
+
+  /// Non-fatal warnings surfaced on the emitted [VoiceActionDraft].
+  final List<String> warnings;
+}
+
+/// Validation outcome rejecting a draft prior to emission.
+@immutable
+final class ActionValidationRejected extends ActionValidationResult {
+  /// Creates an [ActionValidationRejected] result.
+  const ActionValidationRejected({
+    this.reason = VoiceRejectionReason.outOfDomain,
+    this.message,
+  });
+
+  /// Categorized rejection reason emitted in [VoiceRejected].
+  final VoiceRejectionReason reason;
+
+  /// Optional diagnostic detail emitted in [VoiceRejected].
+  final String? message;
+}
+
+/// Host callback invoked before emitting [VoiceActionDraft] to enforce
+/// domain-specific rules without coupling domain logic into the SDK.
+typedef ActionValidator = FutureOr<ActionValidationResult> Function({
+  required String tool,
+  required Map<String, Object?> args,
+  required String rawTranscript,
+  ScreenContext? context,
+});
+
+/// Validates local model artifacts before loading native inference runtimes.
+typedef ModelFileValidator = FutureOr<void> Function(ModelBundlePaths paths);
+
+/// Headless orchestrator for the offline-first 3-stage voice pipeline:
+/// 1. Optional VAD silence trimming + offline STT transcription.
+/// 2. Tier-1 deterministic intent routing (`Tier1IntentRouter`).
+/// 3. Tier-2 constrained LLM decoding (`SchemaGbnfCompiler` +
+///    `PromptTemplateFormatter` + `LlmEngine`) with strict JSON/schema
+///    validation, entity resolution, and host action validation.
 class VoiceAssistantSdk {
   /// Creates a configured [VoiceAssistantSdk] instance.
   VoiceAssistantSdk({
@@ -23,8 +90,24 @@ class VoiceAssistantSdk {
     this.piiRedactor = const NoOpPiiRedactor(),
     this.telemetryStore = const NoOpTelemetryStore(),
     this.audioInputAdapter,
-    this.config = const VoiceRuntimeConfig(),
-  });
+    this.config = VoiceRuntimeConfig.defaults,
+    this.vadEngine,
+    this.sttEngine,
+    this.llmEngine,
+    this.schemaGbnfCompiler = const SchemaGbnfCompiler(),
+    this.promptTemplateFormatter = const PromptTemplateFormatter(),
+    this.tier1IntentRouter = const Tier1IntentRouter(),
+    this.actionValidator,
+    this.modelFileValidator,
+    this.validateModelFiles = true,
+  }) {
+    final captureEvents = audioInputAdapter?.captureEvents;
+    if (captureEvents != null) {
+      _audioEventsSubscription = captureEvents.listen(_handleAudioCaptureEvent);
+    }
+  }
+
+  static const String _globalScreenId = '__global__';
 
   /// Resolves local filesystem paths for STT, LLM, VAD, and optional LoRA weights.
   final ModelProvider modelProvider;
@@ -47,12 +130,46 @@ class VoiceAssistantSdk {
   /// Runtime performance and guardrail configuration.
   final VoiceRuntimeConfig config;
 
+  /// Optional voice activity detection engine used to trim silence before STT.
+  final VadEngine? vadEngine;
+
+  /// Optional offline speech-to-text engine.
+  final SttEngine? sttEngine;
+
+  /// Optional offline LLM engine for Tier-2 constrained JSON tool calling.
+  final LlmEngine? llmEngine;
+
+  /// Compiler producing GBNF grammars and Schema-in-Prompt text per screen.
+  final SchemaGbnfCompiler schemaGbnfCompiler;
+
+  /// Prompt formatter enforcing Qwen3 ChatML and thinking-mode disabling.
+  final PromptTemplateFormatter promptTemplateFormatter;
+
+  /// Deterministic Tier-1 fast-path matcher evaluated before invoking [llmEngine].
+  final Tier1IntentRouter tier1IntentRouter;
+
+  /// Optional host validator invoked prior to emitting [VoiceActionDraft].
+  final ActionValidator? actionValidator;
+
+  /// Optional custom model file validator replacing the default filesystem
+  /// existence and non-zero size check in [initialize].
+  final ModelFileValidator? modelFileValidator;
+
+  /// Whether [initialize] runs model file validation before loading engines.
+  ///
+  /// Set to `false` in unit tests using fake engines and virtual paths.
+  final bool validateModelFiles;
+
   final StreamController<VoiceEvent> _eventController =
       StreamController<VoiceEvent>.broadcast();
 
+  StreamSubscription<AudioCaptureEvent>? _audioEventsSubscription;
+  Timer? _idleUnloadTimer;
   VoiceSessionState _state = VoiceSessionState.uninitialized;
   ScreenContext? _activeContext;
   ModelBundlePaths? _resolvedModels;
+  int _activeRequestId = 0;
+  int? _currentProcessingRequestId;
 
   /// Broadcast stream of lifecycle, draft, low-confidence, and rejection events.
   Stream<VoiceEvent> get events => _eventController.stream;
@@ -66,7 +183,8 @@ class VoiceAssistantSdk {
   /// Resolved model bundle paths available after [initialize].
   ModelBundlePaths? get resolvedModels => _resolvedModels;
 
-  /// Resolves local model paths and prepares the background inference runtime.
+  /// Resolves and validates local model paths and loads configured VAD/STT
+  /// engines. The LLM engine is loaded lazily on first Tier-2 inference.
   Future<void> initialize() async {
     _ensureNotDisposed();
     if (_state == VoiceSessionState.ready) {
@@ -74,35 +192,86 @@ class VoiceAssistantSdk {
     }
 
     try {
-      _resolvedModels = await modelProvider.resolvePaths();
-      // TODO(phase-1): Spawn background Dart Isolate, load stock STT runtime
-      // (whisper.cpp vs sherpa_onnx per Exynos 1380 benchmark), and configure
-      // lazy mmap handle for llama.cpp with ARM big.LITTLE thread pinning.
+      final resolved = await modelProvider.resolvePaths();
+      if (_state == VoiceSessionState.disposed) {
+        return;
+      }
+
+      if (validateModelFiles) {
+        final validator = modelFileValidator ?? _defaultValidateModelFiles;
+        await validator(resolved);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+      }
+
+      _resolvedModels = resolved;
+
+      final vad = vadEngine;
+      final vadPath = resolved.vadModelPath;
+      if (vad != null && vadPath != null) {
+        await vad.load(vadPath);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+      }
+
+      final stt = sttEngine;
+      if (stt != null) {
+        await stt.load(resolved.sttModelPath, config: config);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+      }
+
       _setState(VoiceSessionState.ready);
-    } catch (error) {
-      _setState(VoiceSessionState.error);
+    } catch (_) {
+      if (_state != VoiceSessionState.disposed) {
+        _setState(VoiceSessionState.error);
+      }
       rethrow;
     }
   }
 
   /// Updates the active screen context used to scope SIP and GBNF grammars.
+  ///
+  /// Any in-flight inference started under the previous screen context is
+  /// marked stale and its output is dropped.
   void setActiveContext(ScreenContext context) {
     _ensureNotDisposed();
     _activeContext = context;
-    // TODO(phase-2): Compile Schema-in-Prompt + compact whitespace-free GBNF
-    // for actionRegistry.actionsForScreen(context.screenId).
+    if (_state == VoiceSessionState.processing) {
+      _activeRequestId++;
+    }
   }
 
   /// Begins push-to-talk capture using [audioInputAdapter] when configured.
+  ///
+  /// Also resets the idle LLM unload watchdog and triggers asynchronous
+  /// [LlmEngine.preWarm] when the LLM weights are already loaded.
   Future<void> startPtt() async {
     _ensureReady();
     _setState(VoiceSessionState.listening);
-    // TODO(phase-3): Trigger asynchronous madvise(MADV_WILLNEED) pre-warming
-    // and enforce config.maxUtteranceDuration auto-stop guardrail.
-    await audioInputAdapter?.startCapture();
+    _resetIdleUnloadTimer();
+
+    final llm = llmEngine;
+    if (llm != null && llm.isLoaded) {
+      unawaited(llm.preWarm().catchError((Object _, StackTrace __) {}));
+    }
+
+    try {
+      await audioInputAdapter?.startCapture();
+    } catch (_) {
+      if (_state == VoiceSessionState.listening) {
+        _setState(VoiceSessionState.ready);
+      }
+      rethrow;
+    }
   }
 
   /// Ends push-to-talk capture and submits recorded audio into the pipeline.
+  ///
+  /// Returns cleanly without error when not currently listening.
   Future<void> stopPtt() async {
     _ensureNotDisposed();
     if (_state != VoiceSessionState.listening) {
@@ -116,6 +285,10 @@ class VoiceAssistantSdk {
     }
 
     final samples = await adapter.stopCapture();
+    if (_state != VoiceSessionState.listening) {
+      return;
+    }
+
     await feedPcm(samples);
   }
 
@@ -127,6 +300,11 @@ class VoiceAssistantSdk {
     _ensureNotDisposed();
     if (_state == VoiceSessionState.uninitialized) {
       throw StateError('Call initialize() before calling feedPcm().');
+    }
+    if (_state == VoiceSessionState.processing) {
+      throw StateError(
+        'VoiceAssistantSdk is already processing an utterance.',
+      );
     }
     if (sampleRateHz <= 0) {
       throw ArgumentError.value(sampleRateHz, 'sampleRateHz', 'Must be > 0');
@@ -146,29 +324,787 @@ class VoiceAssistantSdk {
       return;
     }
 
+    final requestId = ++_activeRequestId;
+    final requestContext = _activeContext;
+    final stopwatch = Stopwatch()..start();
+    _currentProcessingRequestId = requestId;
     _setState(VoiceSessionState.processing);
-    // TODO(phase-1): Run Silero VAD + STT transcription, Tier-1 regex/fuzzy
-    // fast path, and Stage-3 llama.cpp constrained decode (with
-    // config.disableThinkingMode enforced), followed by entityResolver lookup.
-    _setState(VoiceSessionState.ready);
-    _emit(
-      const VoiceRejected(
-        reason: VoiceRejectionReason.unrecognized,
-        rawTranscript: '',
-        message:
-            'Native STT/LLM inference engines are not wired yet (Phase 1).',
-      ),
+
+    final pipelineFuture = _runPipeline(
+      samples: samples,
+      sampleRateHz: sampleRateHz,
+      requestId: requestId,
+      requestContext: requestContext,
+      stopwatch: stopwatch,
     );
+    // Swallow errors on the uncancelled inner future if timeout wins the race.
+    unawaited(pipelineFuture.catchError((Object _, StackTrace __) {}));
+
+    try {
+      await pipelineFuture.timeout(config.inferenceTimeout);
+    } on TimeoutException {
+      if (_state != VoiceSessionState.disposed &&
+          _currentProcessingRequestId == requestId) {
+        _activeRequestId++;
+        _setState(VoiceSessionState.ready);
+        _emit(
+          VoiceRejected(
+            reason: VoiceRejectionReason.unrecognized,
+            rawTranscript: '',
+            message: 'Voice inference timed out after '
+                '${config.inferenceTimeout.inMilliseconds}ms.',
+          ),
+        );
+      }
+    } finally {
+      if (_currentProcessingRequestId == requestId) {
+        _currentProcessingRequestId = null;
+        if (_state == VoiceSessionState.processing) {
+          _setState(VoiceSessionState.ready);
+        }
+      }
+    }
   }
 
-  /// Releases audio resources and closes the event stream permanently.
+  /// Immediately unloads LLM weights when the session is idle to relieve
+  /// memory pressure (e.g., 4 GB iPad Jetsam protection).
+  Future<void> handleMemoryPressure() async {
+    if (_state == VoiceSessionState.disposed ||
+        _state == VoiceSessionState.processing ||
+        _state == VoiceSessionState.listening) {
+      return;
+    }
+    _cancelIdleUnloadTimer();
+    final llm = llmEngine;
+    if (llm != null && llm.isLoaded) {
+      await llm.unload();
+    }
+  }
+
+  /// Redacts [rawTranscript] using [piiRedactor] before writing a confirmed
+  /// [CorrectionDelta] to [telemetryStore].
+  Future<void> recordConfirmedDelta({
+    required String module,
+    required String rawTranscript,
+    required Map<String, Object?> predictedAction,
+    required Map<String, Object?> actualAction,
+    required String deltaType,
+    DateTime? recordedAt,
+  }) async {
+    _ensureNotDisposed();
+    final redacted = piiRedactor.redact(rawTranscript);
+    final delta = CorrectionDelta(
+      module: module,
+      redactedTranscript: redacted,
+      predictedAction: _deepFreezeMap(predictedAction),
+      actualAction: _deepFreezeMap(actualAction),
+      deltaType: deltaType,
+      recordedAt: (recordedAt ?? DateTime.now()).toUtc(),
+    );
+    await telemetryStore.recordDelta(delta);
+  }
+
+  /// Releases audio and inference resources and closes the event stream.
   Future<void> dispose() async {
     if (_state == VoiceSessionState.disposed) {
       return;
     }
-    await audioInputAdapter?.dispose();
+
+    _activeRequestId++;
+    _cancelIdleUnloadTimer();
+    await _audioEventsSubscription?.cancel();
+    _audioEventsSubscription = null;
+
     _setState(VoiceSessionState.disposed);
+
+    await audioInputAdapter?.dispose();
+    await vadEngine?.dispose();
+    await sttEngine?.dispose();
+    await llmEngine?.dispose();
     await _eventController.close();
+  }
+
+  Future<void> _runPipeline({
+    required Int16List samples,
+    required int sampleRateHz,
+    required int requestId,
+    required ScreenContext? requestContext,
+    required Stopwatch stopwatch,
+  }) async {
+    bool isStale() =>
+        _state == VoiceSessionState.disposed || requestId != _activeRequestId;
+
+    final stt = sttEngine;
+    if (stt == null) {
+      _rejectIfCurrent(
+        requestId,
+        reason: VoiceRejectionReason.unrecognized,
+        rawTranscript: '',
+        message: 'No STT engine configured.',
+      );
+      return;
+    }
+
+    var speechSamples = samples;
+    final vad = vadEngine;
+    if (vad != null) {
+      speechSamples = await vad.trimSilence(
+        samples,
+        sampleRateHz: sampleRateHz,
+      );
+      if (isStale()) {
+        return;
+      }
+      if (speechSamples.isEmpty) {
+        _rejectIfCurrent(
+          requestId,
+          reason: VoiceRejectionReason.unrecognized,
+          rawTranscript: '',
+          message: 'No speech detected after VAD silence trimming.',
+        );
+        return;
+      }
+    }
+
+    final transcription = await stt.transcribe(
+      speechSamples,
+      sampleRateHz: sampleRateHz,
+    );
+    if (isStale()) {
+      return;
+    }
+
+    final rawTranscript = transcription.text.trim();
+    if (rawTranscript.isEmpty) {
+      _rejectIfCurrent(
+        requestId,
+        reason: VoiceRejectionReason.unrecognized,
+        rawTranscript: '',
+        message: 'STT returned an empty transcript.',
+      );
+      return;
+    }
+
+    final screenId = requestContext?.screenId ?? _globalScreenId;
+    final actions = actionRegistry.actionsForScreen(screenId);
+    final actionsByName = <String, ActionSchema>{
+      for (final action in actions) action.name: action,
+    };
+
+    final tier1Match = tier1IntentRouter.match(rawTranscript, actions);
+    if (tier1Match != null) {
+      final matchedSchema = actionsByName[tier1Match.tool];
+      if (matchedSchema != null) {
+        await _finalizeCandidateAction(
+          requestId: requestId,
+          schema: matchedSchema,
+          args: _deepCopyMap(tier1Match.args),
+          rawTranscript: rawTranscript,
+          requestContext: requestContext,
+          stopwatch: stopwatch,
+          isStale: isStale,
+        );
+        return;
+      }
+    }
+
+    final llm = llmEngine;
+    if (llm == null) {
+      _rejectIfCurrent(
+        requestId,
+        reason: VoiceRejectionReason.unrecognized,
+        rawTranscript: rawTranscript,
+        message: 'No LLM engine configured for Tier-2 inference.',
+      );
+      return;
+    }
+
+    if (!llm.isLoaded) {
+      final models = _resolvedModels;
+      if (models == null) {
+        _rejectIfCurrent(
+          requestId,
+          reason: VoiceRejectionReason.unrecognized,
+          rawTranscript: rawTranscript,
+          message: 'Model bundle paths are not resolved.',
+        );
+        return;
+      }
+      await llm.load(models, config);
+      if (isStale()) {
+        return;
+      }
+    }
+    _resetIdleUnloadTimer();
+
+    final compiledGrammar = schemaGbnfCompiler.compile(screenId, actions);
+    final prompt = promptTemplateFormatter.format(
+      systemPromptSchema: compiledGrammar.systemPromptSchema,
+      transcript: rawTranscript,
+      screenId: requestContext?.screenId,
+      contextParams: requestContext?.contextParams ?? const <String, Object?>{},
+      disableThinkingMode: config.disableThinkingMode,
+    );
+
+    final generation = await llm.generate(
+      LlmGenerationRequest(
+        prompt: prompt,
+        grammarGbnf: compiledGrammar.gbnf,
+      ),
+    );
+    if (isStale()) {
+      return;
+    }
+    _resetIdleUnloadTimer();
+
+    final parsed = _parseAndValidateLlmOutput(
+      rawOutput: generation.text,
+      compiledGrammar: compiledGrammar,
+      actionsByName: actionsByName,
+    );
+    if (parsed.rejectionReason != null) {
+      _rejectIfCurrent(
+        requestId,
+        reason: parsed.rejectionReason!,
+        rawTranscript: rawTranscript,
+        message: parsed.rejectionMessage,
+      );
+      return;
+    }
+
+    await _finalizeCandidateAction(
+      requestId: requestId,
+      schema: parsed.schema!,
+      args: parsed.args!,
+      rawTranscript: rawTranscript,
+      requestContext: requestContext,
+      stopwatch: stopwatch,
+      isStale: isStale,
+    );
+  }
+
+  Future<void> _finalizeCandidateAction({
+    required int requestId,
+    required ActionSchema schema,
+    required Map<String, Object?> args,
+    required String rawTranscript,
+    required ScreenContext? requestContext,
+    required Stopwatch stopwatch,
+    required bool Function() isStale,
+  }) async {
+    final resolver = entityResolver;
+    if (resolver != null && schema.entityFields.isNotEmpty) {
+      final lowConfidenceEvent = await _resolveEntityFields(
+        resolver: resolver,
+        schema: schema,
+        args: args,
+        rawTranscript: rawTranscript,
+        isStale: isStale,
+      );
+      if (isStale()) {
+        return;
+      }
+      if (lowConfidenceEvent != null) {
+        _emitAfterReady(requestId, lowConfidenceEvent);
+        return;
+      }
+    }
+
+    var warnings = const <String>[];
+    final validator = actionValidator;
+    if (validator != null) {
+      final validation = await validator(
+        tool: schema.name,
+        args: _deepFreezeMap(args),
+        rawTranscript: rawTranscript,
+        context: requestContext,
+      );
+      if (isStale()) {
+        return;
+      }
+      switch (validation) {
+        case ActionValidationRejected(:final reason, :final message):
+          _rejectIfCurrent(
+            requestId,
+            reason: reason,
+            rawTranscript: rawTranscript,
+            message: message,
+          );
+          return;
+        case ActionValidationAllowed(warnings: final allowedWarnings):
+          warnings = List<String>.unmodifiable(allowedWarnings);
+      }
+    }
+
+    _emitAfterReady(
+      requestId,
+      VoiceActionDraft(
+        tool: schema.name,
+        args: _deepFreezeMap(args),
+        rawTranscript: rawTranscript,
+        latency: stopwatch.elapsed,
+        warnings: warnings,
+      ),
+    );
+  }
+
+  Future<VoiceLowConfidence?> _resolveEntityFields({
+    required EntityResolver resolver,
+    required ActionSchema schema,
+    required Map<String, Object?> args,
+    required String rawTranscript,
+    required bool Function() isStale,
+  }) async {
+    for (final fieldPath in schema.entityFields) {
+      final segments = fieldPath
+          .split('.')
+          .where((segment) => segment.isNotEmpty)
+          .toList(growable: false);
+      if (segments.isEmpty) {
+        continue;
+      }
+
+      final event = await _resolveAtPath(
+        resolver: resolver,
+        schema: schema,
+        rootArgs: args,
+        container: args,
+        segments: segments,
+        segmentIndex: 0,
+        concretePath: '',
+        rawTranscript: rawTranscript,
+        isStale: isStale,
+      );
+      if (isStale()) {
+        return null;
+      }
+      if (event != null) {
+        return event;
+      }
+    }
+    return null;
+  }
+
+  Future<VoiceLowConfidence?> _resolveAtPath({
+    required EntityResolver resolver,
+    required ActionSchema schema,
+    required Map<String, Object?> rootArgs,
+    required Map<String, Object?> container,
+    required List<String> segments,
+    required int segmentIndex,
+    required String concretePath,
+    required String rawTranscript,
+    required bool Function() isStale,
+  }) async {
+    final rawSegment = segments[segmentIndex];
+    final isArray = rawSegment.endsWith('[]');
+    final key =
+        isArray ? rawSegment.substring(0, rawSegment.length - 2) : rawSegment;
+    final isLeaf = segmentIndex == segments.length - 1;
+    final nextPrefix = concretePath.isEmpty ? key : '$concretePath.$key';
+
+    final currentValue = container[key];
+    if (isArray) {
+      if (currentValue is! List<Object?>) {
+        return null;
+      }
+      for (var i = 0; i < currentValue.length; i++) {
+        final item = currentValue[i];
+        final itemPath = '$nextPrefix[$i]';
+        if (isLeaf) {
+          if (item is! String) {
+            continue;
+          }
+          final resolution = await resolver.resolve(
+            field: key,
+            rawValue: item,
+          );
+          if (isStale()) {
+            return null;
+          }
+          if (!resolution.isHighConfidence) {
+            return VoiceLowConfidence(
+              tool: schema.name,
+              field: itemPath,
+              partialArgs: _deepFreezeMap(rootArgs),
+              candidates: List<EntityCandidate>.unmodifiable(
+                resolution.candidates,
+              ),
+              rawTranscript: rawTranscript,
+            );
+          }
+          currentValue[i] = resolution.resolvedId;
+        } else if (item is Map<String, Object?>) {
+          final event = await _resolveAtPath(
+            resolver: resolver,
+            schema: schema,
+            rootArgs: rootArgs,
+            container: item,
+            segments: segments,
+            segmentIndex: segmentIndex + 1,
+            concretePath: itemPath,
+            rawTranscript: rawTranscript,
+            isStale: isStale,
+          );
+          if (isStale()) {
+            return null;
+          }
+          if (event != null) {
+            return event;
+          }
+        }
+      }
+      return null;
+    }
+
+    if (isLeaf) {
+      if (currentValue is! String) {
+        return null;
+      }
+      final resolution = await resolver.resolve(
+        field: key,
+        rawValue: currentValue,
+      );
+      if (isStale()) {
+        return null;
+      }
+      if (!resolution.isHighConfidence) {
+        return VoiceLowConfidence(
+          tool: schema.name,
+          field: nextPrefix,
+          partialArgs: _deepFreezeMap(rootArgs),
+          candidates: List<EntityCandidate>.unmodifiable(resolution.candidates),
+          rawTranscript: rawTranscript,
+        );
+      }
+      container[key] = resolution.resolvedId;
+      return null;
+    }
+
+    if (currentValue is Map<String, Object?>) {
+      return _resolveAtPath(
+        resolver: resolver,
+        schema: schema,
+        rootArgs: rootArgs,
+        container: currentValue,
+        segments: segments,
+        segmentIndex: segmentIndex + 1,
+        concretePath: nextPrefix,
+        rawTranscript: rawTranscript,
+        isStale: isStale,
+      );
+    }
+    return null;
+  }
+
+  _ParsedLlmOutput _parseAndValidateLlmOutput({
+    required String rawOutput,
+    required CompiledScreenGrammar compiledGrammar,
+    required Map<String, ActionSchema> actionsByName,
+  }) {
+    final trimmed = rawOutput.trim();
+    if (trimmed.isEmpty) {
+      return const _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.unrecognized,
+        'LLM returned empty output.',
+      );
+    }
+
+    if (trimmed.contains('<think>') || trimmed.contains('</think>')) {
+      return const _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.unrecognized,
+        'LLM output contained unexpected thinking tags.',
+      );
+    }
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(trimmed);
+    } on FormatException catch (error) {
+      return _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.unrecognized,
+        'Malformed LLM JSON output: ${error.message}',
+      );
+    }
+
+    if (decoded is! Map<Object?, Object?>) {
+      return const _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.unrecognized,
+        'LLM output must be a JSON object.',
+      );
+    }
+
+    final rawTool = decoded['tool'];
+    if (rawTool is! String || rawTool.trim().isEmpty) {
+      return const _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.unrecognized,
+        'LLM JSON output must contain a non-empty string "tool" field.',
+      );
+    }
+
+    final rawArgs = decoded['args'];
+    if (rawArgs is! Map<Object?, Object?>) {
+      return const _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.unrecognized,
+        'LLM JSON output must contain an object "args" field.',
+      );
+    }
+
+    if (rawTool == SchemaGbnfCompiler.rejectActionName) {
+      return const _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.outOfDomain,
+        'Action rejected by model as out of domain or unclear.',
+      );
+    }
+
+    final schema = actionsByName[rawTool];
+    if (schema == null || !compiledGrammar.allowedToolNames.contains(rawTool)) {
+      return _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.outOfDomain,
+        'Unknown tool "$rawTool" for active screen.',
+      );
+    }
+
+    final typedArgs = _deepCopyDynamicMap(rawArgs);
+    final schemaError = _validateNodeAgainstSchema(
+      value: typedArgs,
+      schema: schema.parametersSchema,
+      path: '$rawTool.args',
+    );
+    if (schemaError != null) {
+      return _ParsedLlmOutput.rejected(
+        VoiceRejectionReason.unrecognized,
+        schemaError,
+      );
+    }
+
+    return _ParsedLlmOutput.valid(schema: schema, args: typedArgs);
+  }
+
+  String? _validateNodeAgainstSchema({
+    required Object? value,
+    required Map<String, Object?> schema,
+    required String path,
+  }) {
+    final type = schema['type'];
+    return switch (type) {
+      'object' => _validateObject(value, schema, path),
+      'array' => _validateArray(value, schema, path),
+      'string' => _validateString(value, schema, path),
+      'integer' => _validateInteger(value, schema, path),
+      'boolean' => value is bool
+          ? null
+          : 'Expected boolean at "$path", got ${value.runtimeType}.',
+      _ => null,
+    };
+  }
+
+  String? _validateObject(
+    Object? value,
+    Map<String, Object?> schema,
+    String path,
+  ) {
+    if (value is! Map<String, Object?>) {
+      return 'Expected object at "$path", got ${value.runtimeType}.';
+    }
+
+    final rawRequired = schema['required'];
+    if (rawRequired is List<Object?>) {
+      for (final item in rawRequired) {
+        if (item is String && !value.containsKey(item)) {
+          return 'Missing required field "$path.$item".';
+        }
+      }
+    }
+
+    final rawProps = schema['properties'];
+    final props = rawProps is Map<Object?, Object?> ? rawProps : null;
+    final disallowAdditional = schema['additionalProperties'] == false;
+
+    for (final entry in value.entries) {
+      final key = entry.key;
+      final propSchema = props?[key];
+      if (propSchema is Map<String, Object?>) {
+        final error = _validateNodeAgainstSchema(
+          value: entry.value,
+          schema: propSchema,
+          path: '$path.$key',
+        );
+        if (error != null) {
+          return error;
+        }
+      } else if (disallowAdditional) {
+        return 'Unexpected field "$path.$key".';
+      }
+    }
+
+    return null;
+  }
+
+  String? _validateArray(
+    Object? value,
+    Map<String, Object?> schema,
+    String path,
+  ) {
+    if (value is! List<Object?>) {
+      return 'Expected array at "$path", got ${value.runtimeType}.';
+    }
+
+    final minItems = schema['minItems'];
+    if (minItems is int && value.length < minItems) {
+      return 'Array at "$path" must have at least $minItems item(s), '
+          'got ${value.length}.';
+    }
+
+    final itemSchema = schema['items'];
+    if (itemSchema is Map<String, Object?>) {
+      for (var i = 0; i < value.length; i++) {
+        final error = _validateNodeAgainstSchema(
+          value: value[i],
+          schema: itemSchema,
+          path: '$path[$i]',
+        );
+        if (error != null) {
+          return error;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  String? _validateString(
+    Object? value,
+    Map<String, Object?> schema,
+    String path,
+  ) {
+    if (value is! String) {
+      return 'Expected string at "$path", got ${value.runtimeType}.';
+    }
+
+    final rawEnum = schema['enum'];
+    if (rawEnum is List<Object?> && !rawEnum.contains(value)) {
+      return 'Value "$value" at "$path" is not in allowed enum values.';
+    }
+
+    final rawPattern = schema['pattern'];
+    if (rawPattern is String && !RegExp(rawPattern).hasMatch(value)) {
+      return 'Value "$value" at "$path" does not match pattern /$rawPattern/.';
+    }
+
+    return null;
+  }
+
+  String? _validateInteger(
+    Object? value,
+    Map<String, Object?> schema,
+    String path,
+  ) {
+    if (value is! int) {
+      return 'Expected integer at "$path", got ${value.runtimeType}.';
+    }
+
+    final minimum = schema['minimum'];
+    if (minimum is int && value < minimum) {
+      return 'Value $value at "$path" must be >= $minimum.';
+    }
+
+    return null;
+  }
+
+  void _handleAudioCaptureEvent(AudioCaptureEvent event) {
+    if (_state != VoiceSessionState.listening) {
+      return;
+    }
+
+    switch (event) {
+      case AudioCaptureInterrupted(:final message):
+        unawaited(
+          _abortListening(
+            reason: VoiceRejectionReason.audioInterrupted,
+            message: message ?? 'Capture aborted due to audio interruption.',
+          ),
+        );
+      case AudioCaptureMaxDuration(:final samples):
+        if (samples != null) {
+          unawaited(feedPcm(samples).catchError((Object _, StackTrace __) {}));
+        } else {
+          unawaited(stopPtt().catchError((Object _, StackTrace __) {}));
+        }
+    }
+  }
+
+  Future<void> _abortListening({
+    required VoiceRejectionReason reason,
+    required String message,
+  }) async {
+    try {
+      await audioInputAdapter?.abortCapture();
+    } catch (_) {
+      // Best-effort abort; still release SDK state back to ready.
+    }
+    if (_state == VoiceSessionState.disposed) {
+      return;
+    }
+    _setState(VoiceSessionState.ready);
+    _emit(
+      VoiceRejected(
+        reason: reason,
+        rawTranscript: '',
+        message: message,
+      ),
+    );
+  }
+
+  void _resetIdleUnloadTimer() {
+    _cancelIdleUnloadTimer();
+    final llm = llmEngine;
+    if (llm == null || _state == VoiceSessionState.disposed) {
+      return;
+    }
+    _idleUnloadTimer = Timer(config.idleUnloadAfter, () {
+      _idleUnloadTimer = null;
+      if (_state == VoiceSessionState.disposed ||
+          _state == VoiceSessionState.processing ||
+          _state == VoiceSessionState.listening) {
+        return;
+      }
+      if (llm.isLoaded) {
+        unawaited(llm.unload().catchError((Object _, StackTrace __) {}));
+      }
+    });
+  }
+
+  void _cancelIdleUnloadTimer() {
+    _idleUnloadTimer?.cancel();
+    _idleUnloadTimer = null;
+  }
+
+  void _rejectIfCurrent(
+    int requestId, {
+    required VoiceRejectionReason reason,
+    required String rawTranscript,
+    String? message,
+  }) {
+    _emitAfterReady(
+      requestId,
+      VoiceRejected(
+        reason: reason,
+        rawTranscript: rawTranscript,
+        message: message,
+      ),
+    );
+  }
+
+  void _emitAfterReady(int requestId, VoiceEvent event) {
+    if (_state == VoiceSessionState.disposed || requestId != _activeRequestId) {
+      return;
+    }
+    if (_currentProcessingRequestId == requestId) {
+      _currentProcessingRequestId = null;
+    }
+    _setState(VoiceSessionState.ready);
+    _emit(event);
   }
 
   void _setState(VoiceSessionState next) {
@@ -199,4 +1135,88 @@ class VoiceAssistantSdk {
       );
     }
   }
+
+  static Future<void> _defaultValidateModelFiles(ModelBundlePaths paths) async {
+    await _ensureNonEmptyFile(paths.sttModelPath, 'STT');
+    await _ensureNonEmptyFile(paths.llmModelPath, 'LLM');
+    final vadPath = paths.vadModelPath;
+    if (vadPath != null) {
+      await _ensureNonEmptyFile(vadPath, 'VAD');
+    }
+    final loraPath = paths.loraAdapterPath;
+    if (loraPath != null) {
+      await _ensureNonEmptyFile(loraPath, 'LoRA');
+    }
+  }
+
+  static Future<void> _ensureNonEmptyFile(String path, String label) async {
+    final file = File(path);
+    if (!await file.exists()) {
+      throw FileSystemException('$label model file does not exist.', path);
+    }
+    final length = await file.length();
+    if (length <= 0) {
+      throw FileSystemException('$label model file is empty (0 bytes).', path);
+    }
+  }
+
+  static Map<String, Object?> _deepCopyMap(Map<String, Object?> source) =>
+      _deepCopyDynamicMap(source);
+
+  static Map<String, Object?> _deepCopyDynamicMap(
+    Map<Object?, Object?> source,
+  ) {
+    final copy = <String, Object?>{};
+    for (final entry in source.entries) {
+      copy['${entry.key}'] = _deepCopyValue(entry.value);
+    }
+    return copy;
+  }
+
+  static Object? _deepCopyValue(Object? value) {
+    if (value is Map<Object?, Object?>) {
+      return _deepCopyDynamicMap(value);
+    }
+    if (value is List<Object?>) {
+      return value.map(_deepCopyValue).toList(growable: true);
+    }
+    return value;
+  }
+
+  static Map<String, Object?> _deepFreezeMap(Map<Object?, Object?> source) {
+    final frozen = <String, Object?>{};
+    for (final entry in source.entries) {
+      frozen['${entry.key}'] = _deepFreezeValue(entry.value);
+    }
+    return Map<String, Object?>.unmodifiable(frozen);
+  }
+
+  static Object? _deepFreezeValue(Object? value) {
+    if (value is Map<Object?, Object?>) {
+      return _deepFreezeMap(value);
+    }
+    if (value is List<Object?>) {
+      return List<Object?>.unmodifiable(value.map(_deepFreezeValue));
+    }
+    return value;
+  }
+}
+
+final class _ParsedLlmOutput {
+  const _ParsedLlmOutput.valid({
+    required ActionSchema this.schema,
+    required Map<String, Object?> this.args,
+  })  : rejectionReason = null,
+        rejectionMessage = null;
+
+  const _ParsedLlmOutput.rejected(
+    VoiceRejectionReason this.rejectionReason,
+    this.rejectionMessage,
+  )   : schema = null,
+        args = null;
+
+  final ActionSchema? schema;
+  final Map<String, Object?>? args;
+  final VoiceRejectionReason? rejectionReason;
+  final String? rejectionMessage;
 }

@@ -56,6 +56,7 @@ final class VoiceActionDraft extends VoiceEvent {
     required this.args,
     required this.rawTranscript,
     required this.latency,
+    this.warnings = const <String>[],
   });
 
   /// Canonical tool name from [ActionRegistry].
@@ -69,6 +70,10 @@ final class VoiceActionDraft extends VoiceEvent {
 
   /// Measured end-to-end processing latency.
   final Duration latency;
+
+  /// Optional non-fatal warnings emitted by the host validator (e.g., high
+  /// quantity review flags).
+  final List<String> warnings;
 }
 
 /// Partial draft requiring user disambiguation via quick-pick chips.

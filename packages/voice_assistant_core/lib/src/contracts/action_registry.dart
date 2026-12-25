@@ -9,6 +9,7 @@ class ActionSchema {
     required this.description,
     required this.parametersSchema,
     this.fastPathPatterns = const <String>[],
+    this.entityFields = const <String>[],
   });
 
   /// Canonical action identifier (e.g., `navigate`, `adjust_stock`).
@@ -22,6 +23,10 @@ class ActionSchema {
 
   /// Optional regex patterns handled by the Tier-1 deterministic fast path.
   final List<String> fastPathPatterns;
+
+  /// Optional dotted/array field paths (e.g., `item_name`,
+  /// `items[].item_name`) resolved via [EntityResolver] before confirmation.
+  final List<String> entityFields;
 }
 
 /// Represents the currently active host application screen context.

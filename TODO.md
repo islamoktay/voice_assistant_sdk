@@ -53,6 +53,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T02 • Added CompiledScreenGrammar, SchemaGbnfCompiler (JSON Schema subset + SIP builder + regex-to-GBNF + reject_action fallback), and unit tests.`
 - `2026-12-25 • T03 • Added Tier1RouteMatch, Tier1IntentRouter (case-insensitive normalized regex with named captures, Levenshtein literal fuzzy matcher, Turkish/English Unicode & apostrophe normalization), and unit tests.`
 - `2026-12-25 • T04 • Added TurkishSuffixStemmer, CatalogEntry, FuzzyCatalogEntityResolver (pluggable normalizers, live updateCatalog, Levenshtein + token-prefix scoring, Turkish Unicode handling), and unit tests including 500-SKU <50ms check.`
+- `2026-12-25 • T05 • Wired full 3-stage pipeline (VAD/STT, Tier-1 fast path, lazy Tier-2 LLM with GBNF & thinking disabled), strict JSON/schema validation, nested entity resolution, host validator, idle unload watchdog, memory pressure handler, audio interruption/auto-stop events, PII-redacted telemetry helper, and integration tests.`
 
 ## Task Queue
 
@@ -130,7 +131,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_core && dart test)`
   - **Commit:** `feat(core): add TurkishSuffixStemmer and FuzzyCatalogEntityResolver`
 
-- [ ] **T05 `[SOFTWARE]` — End-to-End Pipeline Orchestration & Idle Unload Watchdog**
+- [x] **T05 `[SOFTWARE]` — End-to-End Pipeline Orchestration & Idle Unload Watchdog**
   - **Depends on:** `T01`, `T02`, `T03`, `T04`
   - **Files:**
     - Update `packages/voice_assistant_core/lib/src/contracts/action_registry.dart`

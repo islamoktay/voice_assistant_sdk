@@ -40,7 +40,7 @@ abstract interface class SttEngine {
   /// Loads the STT model weights from [modelPath] using [config].
   Future<void> load(
     String modelPath, {
-    VoiceRuntimeConfig config = const VoiceRuntimeConfig(),
+    VoiceRuntimeConfig config = VoiceRuntimeConfig.defaults,
   });
 
   /// Transcribes mono 16-bit [pcm] audio at [sampleRateHz] into text.

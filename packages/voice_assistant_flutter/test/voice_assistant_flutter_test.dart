@@ -20,6 +20,12 @@ class _StubAudioAdapter implements AudioInputAdapter {
   }
 
   @override
+  Future<void> abortCapture() async {}
+
+  @override
+  Stream<AudioCaptureEvent>? get captureEvents => null;
+
+  @override
   Future<void> dispose() async {}
 }
 
@@ -36,6 +42,7 @@ void main() {
       ),
       actionRegistry: InMemoryActionRegistry(),
       audioInputAdapter: audio,
+      validateModelFiles: false,
     );
     final controller = VoiceAssistantController(sdk: sdk, ownsSdk: true);
     await controller.initialize();
