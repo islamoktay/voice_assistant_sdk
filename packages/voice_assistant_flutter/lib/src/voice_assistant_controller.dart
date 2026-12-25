@@ -19,6 +19,7 @@ class VoiceAssistantController extends ChangeNotifier
     required this.sdk,
     this.ownsSdk = false,
     this.observeMemoryPressure = true,
+    this.onError,
   }) : _state = sdk.state {
     _subscription = sdk.events.listen(_handleEvent);
     if (observeMemoryPressure) {
@@ -35,6 +36,10 @@ class VoiceAssistantController extends ChangeNotifier
   /// Whether OS memory pressure callbacks are forwarded to [sdk].
   final bool observeMemoryPressure;
 
+  /// Optional error handler for asynchronous failures triggered through this
+  /// controller or bound widgets (for example, `startPtt`/`stopPtt` errors).
+  final void Function(Object error, StackTrace stackTrace)? onError;
+
   StreamSubscription<VoiceEvent>? _subscription;
   VoiceSessionState _state;
   VoiceEvent? _lastEvent;
@@ -48,6 +53,21 @@ class VoiceAssistantController extends ChangeNotifier
 
   /// Whether the SDK is currently capturing push-to-talk audio.
   bool get isListening => _state == VoiceSessionState.listening;
+
+  /// Whether the SDK is currently processing a captured utterance.
+  bool get isProcessing => _state == VoiceSessionState.processing;
+
+  /// Whether a new push-to-talk hold can safely start right now.
+  bool get canStartPtt => _state == VoiceSessionState.ready;
+
+  /// Clears [lastEvent] and notifies listeners if it was non-null.
+  void clearLastEvent() {
+    if (_disposed || _lastEvent == null) {
+      return;
+    }
+    _lastEvent = null;
+    notifyListeners();
+  }
 
   /// Initializes the underlying SDK.
   Future<void> initialize() => sdk.initialize();

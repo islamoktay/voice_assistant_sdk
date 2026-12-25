@@ -3,6 +3,19 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
+/// Optional builder allowing hosts to supply a custom editor widget for a
+/// specific draft argument key.
+///
+/// Return `null` to fall back to the default editor for [fieldKey]. Call
+/// [onChanged] with the updated argument value so [GlanceAndTapDraftSheet.onConfirm]
+/// emits the latest value.
+typedef DraftFieldBuilder = Widget? Function(
+  BuildContext context,
+  String fieldKey,
+  Object? value,
+  ValueChanged<Object?> onChanged,
+);
+
 /// Human-in-the-loop confirmation sheet for a [VoiceActionDraft].
 ///
 /// Displays the predicted [VoiceActionDraft.tool], editable key-value fields
@@ -22,6 +35,7 @@ class GlanceAndTapDraftSheet extends StatefulWidget {
     this.fieldLabels = const <String, String>{},
     this.warningFields = const <String>{},
     this.readOnlyFields = const <String>{},
+    this.fieldBuilder,
     super.key,
   });
 
@@ -57,6 +71,11 @@ class GlanceAndTapDraftSheet extends StatefulWidget {
   /// Optional set of argument keys rendered as non-editable.
   final Set<String> readOnlyFields;
 
+  /// Optional builder for overriding the editor widget of individual fields.
+  ///
+  /// Returning `null` falls back to the default editor for that key.
+  final DraftFieldBuilder? fieldBuilder;
+
   @override
   State<GlanceAndTapDraftSheet> createState() => _GlanceAndTapDraftSheetState();
 }
@@ -68,6 +87,8 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
   final Map<String, bool> _boolValues = <String, bool>{};
   final Map<String, Object?> _originalValues = <String, Object?>{};
   final Map<String, String> _initialSerializedValues = <String, String>{};
+  final Map<String, Object?> _customValues = <String, Object?>{};
+  final Set<String> _customRenderedFields = <String>{};
 
   @override
   void initState() {
@@ -98,6 +119,8 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     _boolValues.clear();
     _originalValues.clear();
     _initialSerializedValues.clear();
+    _customValues.clear();
+    _customRenderedFields.clear();
   }
 
   void _syncFieldsFromDraft(VoiceActionDraft draft) {
@@ -195,7 +218,13 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     }
     final editedArgs = <String, Object?>{};
     for (final key in widget.draft.args.keys) {
-      editedArgs[key] = _parseValue(key);
+      if (_customRenderedFields.contains(key)) {
+        editedArgs[key] = _customValues.containsKey(key)
+            ? _customValues[key]
+            : _originalValues[key];
+      } else {
+        editedArgs[key] = _parseValue(key);
+      }
     }
     widget.onConfirm(editedArgs);
   }
@@ -217,6 +246,7 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     final draft = widget.draft;
     final headingText = widget.title ?? draft.tool;
     final keys = draft.args.keys.toList(growable: false);
+    _customRenderedFields.clear();
 
     return Semantics(
       container: true,
@@ -419,6 +449,24 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     final theme = Theme.of(context);
     final label = _labelFor(fieldKey);
     final original = _originalValues[fieldKey];
+    final currentValue = _customValues.containsKey(fieldKey)
+        ? _customValues[fieldKey]
+        : original;
+    final customWidget = widget.fieldBuilder?.call(
+      context,
+      fieldKey,
+      currentValue,
+      (updated) {
+        setState(() {
+          _customValues[fieldKey] = updated;
+        });
+      },
+    );
+    if (customWidget != null) {
+      _customRenderedFields.add(fieldKey);
+      return customWidget;
+    }
+
     final isWarning = widget.warningFields.contains(fieldKey);
     final isReadOnly = widget.readOnlyFields.contains(fieldKey);
 

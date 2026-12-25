@@ -233,6 +233,156 @@ void main() {
       expect(find.text('Second'), findsOneWidget);
       expect(find.text('First'), findsNothing);
     });
+
+    testWidgets(
+        'supports custom fieldBuilder updating nested List/Map args on onConfirm',
+        (tester) async {
+      Map<String, Object?>? confirmedArgs;
+      const draft = VoiceActionDraft(
+        tool: 'batch_update',
+        args: <String, Object?>{
+          'note': 'Initial',
+          'items': <Object?>[
+            <String, Object?>{'id': 'A1', 'qty': 1},
+          ],
+          'meta': <String, Object?>{'priority': 'normal'},
+        },
+        rawTranscript: 'Update A1 to 3 high priority',
+        latency: Duration(milliseconds: 180),
+      );
+
+      Widget? builder(
+        BuildContext context,
+        String fieldKey,
+        Object? value,
+        ValueChanged<Object?> onChanged,
+      ) {
+        if (fieldKey == 'items') {
+          final list = value! as List<Object?>;
+          return ElevatedButton(
+            key: const ValueKey<String>('custom_items_editor'),
+            onPressed: () {
+              final next = <Object?>[
+                ...list,
+                <String, Object?>{'id': 'B2', 'qty': 3},
+              ];
+              onChanged(next);
+            },
+            child: Text('Items: ${list.length}'),
+          );
+        }
+        if (fieldKey == 'meta') {
+          final map = value! as Map<String, Object?>;
+          return ElevatedButton(
+            key: const ValueKey<String>('custom_meta_editor'),
+            onPressed: () {
+              onChanged(<String, Object?>{
+                ...map,
+                'priority': 'high',
+                'tags': <String>['reviewed'],
+              });
+            },
+            child: Text('Priority: ${map['priority']}'),
+          );
+        }
+        return null;
+      }
+
+      expect(builder, isA<DraftFieldBuilder>());
+
+      await tester.pumpWidget(
+        _wrap(
+          GlanceAndTapDraftSheet(
+            draft: draft,
+            fieldBuilder: builder,
+            onConfirm: (args) => confirmedArgs = args,
+            onCancel: () {},
+          ),
+        ),
+      );
+
+      // Default editor is still used for keys where fieldBuilder returns null.
+      expect(
+        find.byKey(const ValueKey<String>('draft_field_note')),
+        findsOneWidget,
+      );
+      expect(find.text('Items: 1'), findsOneWidget);
+      expect(find.text('Priority: normal'), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('draft_field_note')),
+        'Edited note',
+      );
+      await tester
+          .tap(find.byKey(const ValueKey<String>('custom_items_editor')));
+      await tester.pump();
+      await tester
+          .tap(find.byKey(const ValueKey<String>('custom_meta_editor')));
+      await tester.pump();
+
+      expect(find.text('Items: 2'), findsOneWidget);
+      expect(find.text('Priority: high'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Confirm'));
+      await tester.pump();
+
+      expect(
+        confirmedArgs,
+        equals(<String, Object?>{
+          'note': 'Edited note',
+          'items': <Object?>[
+            <String, Object?>{'id': 'A1', 'qty': 1},
+            <String, Object?>{'id': 'B2', 'qty': 3},
+          ],
+          'meta': <String, Object?>{
+            'priority': 'high',
+            'tags': <String>['reviewed'],
+          },
+        }),
+      );
+    });
+
+    testWidgets(
+        'custom fieldBuilder emits explicit null when cleared via onChanged',
+        (tester) async {
+      Map<String, Object?>? confirmedArgs;
+      const draft = VoiceActionDraft(
+        tool: 'set_location',
+        args: <String, Object?>{'zone': 'North'},
+        rawTranscript: 'Clear zone',
+        latency: Duration(milliseconds: 110),
+      );
+
+      await tester.pumpWidget(
+        _wrap(
+          GlanceAndTapDraftSheet(
+            draft: draft,
+            fieldBuilder: (context, fieldKey, value, onChanged) {
+              if (fieldKey == 'zone') {
+                return TextButton(
+                  key: const ValueKey<String>('clear_zone'),
+                  onPressed: () => onChanged(null),
+                  child: Text('Zone: ${value ?? 'none'}'),
+                );
+              }
+              return null;
+            },
+            onConfirm: (args) => confirmedArgs = args,
+            onCancel: () {},
+          ),
+        ),
+      );
+
+      expect(find.text('Zone: North'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey<String>('clear_zone')));
+      await tester.pump();
+      expect(find.text('Zone: none'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Confirm'));
+      await tester.pump();
+
+      expect(confirmedArgs, equals(<String, Object?>{'zone': null}));
+    });
   });
 
   group('LowConfidenceQuickPickChips', () {

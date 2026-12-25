@@ -6,7 +6,10 @@ import '../voice_assistant_controller.dart';
 
 /// Accessible press-and-hold push-to-talk button bound to a
 /// [VoiceAssistantController].
-class PushToTalkButton extends StatelessWidget {
+///
+/// Tracks the active pointer ID directly via [Listener] so finger drift on
+/// touchscreens never cancels an in-progress PTT hold.
+class PushToTalkButton extends StatefulWidget {
   /// Creates a push-to-talk button.
   const PushToTalkButton({
     required this.controller,
@@ -25,38 +28,127 @@ class PushToTalkButton extends StatelessWidget {
   final String semanticLabel;
 
   @override
+  State<PushToTalkButton> createState() => _PushToTalkButtonState();
+}
+
+class _PushToTalkButtonState extends State<PushToTalkButton> {
+  int? _activePointerId;
+
+  @override
+  void didUpdateWidget(covariant PushToTalkButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      _activePointerId = null;
+    }
+  }
+
+  void _handlePointerDown(PointerDownEvent event) {
+    final controller = widget.controller;
+    if (_activePointerId != null || !controller.canStartPtt) {
+      return;
+    }
+    final pointerId = event.pointer;
+    _activePointerId = pointerId;
+    unawaited(
+      Future<void>.sync(controller.startPtt).catchError(
+        (Object error, StackTrace stackTrace) {
+          if (_activePointerId == pointerId) {
+            _activePointerId = null;
+          }
+          controller.onError?.call(error, stackTrace);
+        },
+      ),
+    );
+  }
+
+  void _handlePointerRelease(int pointerId) {
+    if (_activePointerId != pointerId) {
+      return;
+    }
+    _activePointerId = null;
+    final controller = widget.controller;
+    unawaited(
+      Future<void>.sync(controller.stopPtt).catchError(
+        (Object error, StackTrace stackTrace) {
+          controller.onError?.call(error, stackTrace);
+        },
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
     return ListenableBuilder(
-      listenable: controller,
+      listenable: widget.controller,
       builder: (context, _) {
+        final controller = widget.controller;
         final listening = controller.isListening;
-        final backgroundColor =
-            listening ? theme.colorScheme.error : theme.colorScheme.primary;
-        final foregroundColor =
-            listening ? theme.colorScheme.onError : theme.colorScheme.onPrimary;
+        final processing = controller.isProcessing;
+        final enabled = controller.canStartPtt || listening;
+
+        final Color backgroundColor;
+        final Color foregroundColor;
+        if (listening) {
+          backgroundColor = colorScheme.error;
+          foregroundColor = colorScheme.onError;
+        } else if (controller.canStartPtt) {
+          backgroundColor = colorScheme.primary;
+          foregroundColor = colorScheme.onPrimary;
+        } else {
+          backgroundColor = colorScheme.surfaceContainerHighest;
+          foregroundColor = colorScheme.onSurfaceVariant;
+        }
+
+        final String hint;
+        if (listening) {
+          hint = 'Listening';
+        } else if (processing) {
+          hint = 'Processing';
+        } else if (controller.canStartPtt) {
+          hint = 'Press and hold to talk';
+        } else {
+          hint = 'Unavailable';
+        }
+
+        final Widget child;
+        if (processing) {
+          child = SizedBox(
+            width: widget.size * 0.4,
+            height: widget.size * 0.4,
+            child: CircularProgressIndicator(
+              strokeWidth: 3,
+              color: foregroundColor,
+            ),
+          );
+        } else {
+          child = Icon(
+            listening ? Icons.mic : Icons.mic_none,
+            color: foregroundColor,
+            size: widget.size * 0.45,
+          );
+        }
 
         return Semantics(
           button: true,
-          label: semanticLabel,
-          hint: listening ? 'Listening' : 'Press and hold to talk',
-          child: GestureDetector(
-            onTapDown: (_) => unawaited(controller.startPtt()),
-            onTapUp: (_) => unawaited(controller.stopPtt()),
-            onTapCancel: () => unawaited(controller.stopPtt()),
+          enabled: enabled,
+          label: widget.semanticLabel,
+          hint: hint,
+          child: Listener(
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: _handlePointerDown,
+            onPointerUp: (event) => _handlePointerRelease(event.pointer),
+            onPointerCancel: (event) => _handlePointerRelease(event.pointer),
             child: Container(
-              width: size,
-              height: size,
+              width: widget.size,
+              height: widget.size,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: backgroundColor,
               ),
               alignment: Alignment.center,
-              child: Icon(
-                listening ? Icons.mic : Icons.mic_none,
-                color: foregroundColor,
-                size: size * 0.45,
-              ),
+              child: child,
             ),
           ),
         );
