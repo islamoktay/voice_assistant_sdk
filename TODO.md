@@ -61,6 +61,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T14 • Added standalone examples/airline_crew_demo reference app with airline action registry, TurkishSuffixStemmer catering SKU resolver, seat/location + qty>20 validator, manifest PII redactor, HITL UI flow, and unit/widget/boundary tests.`
 - `2026-12-25 • T15 • Added CorrectionDelta.id, TelemetryStore.markSynced, VoiceAssistantSdk.refreshCatalog fast-loop hook, SqlCipherTelemetryStore with injectable DB/key-provider adapters, 7-day TTL purge, chunked post-upload delete, mandatory PII redaction before write, and unit tests.`
 - `2026-12-25 • T16 • Added pure-Dart streaming Sha256, OtaModelUpdater (SHA-256, base_model_version, bsdiff rejection, backup + atomic POSIX rename), RollbackWatchdog (load-failure & >15% Voice Edit Rate rollback, kill-switch), VoiceAssistantSdk integration, and unit tests.`
+- `2026-12-25 • T08 • Added voice_assistant_native workspace package with stock llama.cpp dart:ffi bindings, background Isolate worker, cooperative C-heap abort flag, POSIX madvise(MADV_WILLNEED) pre-warming, sysconf(_SC_PAGESIZE) helper, NDK r28+ 16 KB Android/iOS build configs, unit tests, and opt-in desktop smoke test.`
 
 ## Task Queue
 
@@ -201,7 +202,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - All rows in `## Decisions & Benchmark Log` populated with measured justification.
   - **Commit:** `docs(benchmarks): record Phase 1 hardware results and locked runtime choices`
 
-- [ ] **T08 `[SOFTWARE]` — Native FFI Plugin & Stock `llama.cpp` Driver**
+- [x] **T08 `[SOFTWARE]` — Native FFI Plugin & Stock `llama.cpp` Driver**
   - **Depends on:** `T05`, `T07`
   - **Files:**
     - Create `packages/voice_assistant_native/pubspec.yaml`
