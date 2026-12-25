@@ -62,6 +62,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T15 • Added CorrectionDelta.id, TelemetryStore.markSynced, VoiceAssistantSdk.refreshCatalog fast-loop hook, SqlCipherTelemetryStore with injectable DB/key-provider adapters, 7-day TTL purge, chunked post-upload delete, mandatory PII redaction before write, and unit tests.`
 - `2026-12-25 • T16 • Added pure-Dart streaming Sha256, OtaModelUpdater (SHA-256, base_model_version, bsdiff rejection, backup + atomic POSIX rename), RollbackWatchdog (load-failure & >15% Voice Edit Rate rollback, kill-switch), VoiceAssistantSdk integration, and unit tests.`
 - `2026-12-25 • T08 • Added voice_assistant_native workspace package with stock llama.cpp dart:ffi bindings, background Isolate worker, cooperative C-heap abort flag, POSIX madvise(MADV_WILLNEED) pre-warming, sysconf(_SC_PAGESIZE) helper, NDK r28+ 16 KB Android/iOS build configs, unit tests, and opt-in desktop smoke test.`
+- `2026-12-25 • T09 • Extended NativeWorkerIsolate for lazy multi-driver STT/VAD/LLM hosting with shared C-heap abort flag; added provisional pre-T07 stock whisper.cpp SttNativeEngine (task='transcribe' enforced) and SileroVadEngine with opt-in CabinNoiseSuppressor toggle, unit/mock tests, and opt-in smoke tests.`
 
 ## Task Queue
 
@@ -227,7 +228,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_native && dart test)`
   - **Commit:** `feat(native): add voice_assistant_native FFI plugin and llama.cpp driver`
 
-- [ ] **T09 `[SOFTWARE]` — Stock STT + Silero VAD FFI Driver**
+- [x] **T09 `[SOFTWARE]` — Stock STT + Silero VAD FFI Driver**
   - **Depends on:** `T08`, `T07`
   - **Files:**
     - Create `packages/voice_assistant_native/lib/src/stt_native_engine.dart`

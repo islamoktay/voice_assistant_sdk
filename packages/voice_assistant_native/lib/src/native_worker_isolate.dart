@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ffi';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart';
@@ -8,8 +9,8 @@ import 'package:voice_assistant_core/voice_assistant_core.dart';
 
 /// Machine-readable error categories surfaced by [NativeEngineException].
 enum NativeEngineErrorCode {
-  /// The stock native dynamic library (e.g., `libllama.so` / `libllama.dylib`)
-  /// could not be opened on the host platform.
+  /// The stock native dynamic library (e.g., `libllama.so` / `libllama.dylib` /
+  /// `libwhisper.so` / `libwhisper.dylib`) could not be opened on the host.
   libraryNotFound,
 
   /// A required C symbol could not be resolved from the loaded native library.
@@ -18,7 +19,7 @@ enum NativeEngineErrorCode {
   /// The configured model or LoRA adapter file is missing or empty on disk.
   modelNotFound,
 
-  /// Native model loading failed (invalid GGUF, incompatible ABI, or OOM).
+  /// Native model loading failed (invalid GGUF/model, incompatible ABI, OOM).
   modelLoadFailed,
 
   /// Native inference context creation failed.
@@ -39,7 +40,7 @@ enum NativeEngineErrorCode {
   /// Inference exceeded the configured timeout and cooperative abort fired.
   timeout,
 
-  /// Native tokenization, decode, or sampling failed at runtime.
+  /// Native tokenization, decode, audio processing, or sampling failed.
   inferenceFailed,
 
   /// The background worker isolate exited unexpectedly.
@@ -94,6 +95,56 @@ class NativeGenerateOutput {
   final bool cancelled;
 }
 
+/// Synchronous result returned by a [NativeSttDriver] inside the worker
+/// isolate.
+@immutable
+class NativeSttOutput {
+  /// Creates a [NativeSttOutput].
+  const NativeSttOutput({
+    required this.text,
+    required this.duration,
+    this.language,
+    this.averageConfidence,
+    this.cancelled = false,
+  });
+
+  /// Transcribed text in the spoken language (never translated).
+  final String text;
+
+  /// Measured inference duration inside the worker isolate.
+  final Duration duration;
+
+  /// Optional detected or forced ISO 639-1 language code.
+  final String? language;
+
+  /// Optional average token confidence score in `[0.0, 1.0]`.
+  final double? averageConfidence;
+
+  /// Whether transcription terminated early due to cooperative cancellation.
+  final bool cancelled;
+}
+
+/// Synchronous result returned by a [NativeVadDriver] inside the worker
+/// isolate.
+@immutable
+class NativeVadOutput {
+  /// Creates a [NativeVadOutput].
+  const NativeVadOutput({
+    required this.pcm,
+    required this.duration,
+    this.cancelled = false,
+  });
+
+  /// Trimmed mono 16-bit PCM speech audio (empty when no speech detected).
+  final Int16List pcm;
+
+  /// Measured VAD processing duration inside the worker isolate.
+  final Duration duration;
+
+  /// Whether VAD processing terminated early due to cooperative cancellation.
+  final bool cancelled;
+}
+
 /// Abstraction over a synchronous native LLM backend executed inside
 /// [NativeWorkerIsolate].
 ///
@@ -131,8 +182,75 @@ abstract interface class NativeLlmDriver {
   void dispose();
 }
 
-/// Top-level or static factory function sent into the spawned worker isolate.
+/// Abstraction over a synchronous native STT backend executed inside
+/// [NativeWorkerIsolate].
+///
+/// Implementations must enforce transcription semantics only
+/// (`task="transcribe"`) and never translate speech into another language.
+abstract interface class NativeSttDriver {
+  /// Whether model weights and context are currently loaded.
+  bool get isLoaded;
+
+  /// Loads STT model weights and configures runtime options (e.g., threads).
+  void load(String modelPath, VoiceRuntimeConfig config);
+
+  /// Transcribes mono 16-bit [pcm] audio synchronously, polling [isCancelled]
+  /// cooperatively and passing [abortFlagAddress] (if non-zero) to native
+  /// abort callbacks.
+  NativeSttOutput transcribe(
+    Int16List pcm, {
+    required int sampleRateHz,
+    String? forcedLanguage,
+    required bool Function() isCancelled,
+    int abortFlagAddress = 0,
+  });
+
+  /// Releases model weights while keeping the driver reloadable.
+  void unload();
+
+  /// Permanently frees all native resources held by this driver.
+  void dispose();
+}
+
+/// Abstraction over a synchronous native VAD backend executed inside
+/// [NativeWorkerIsolate].
+abstract interface class NativeVadDriver {
+  /// Whether model weights and context are currently loaded.
+  bool get isLoaded;
+
+  /// Loads VAD model weights and configures runtime parameters.
+  ///
+  /// [options] carries backend-agnostic parameters (e.g., threshold, padding,
+  /// CPU threads, noise-suppression toggle) as a sendable map so
+  /// [NativeWorkerIsolate] stays decoupled from any specific VAD runtime.
+  void load(String modelPath, {Map<String, Object?> options = const {}});
+
+  /// Trims silence from mono 16-bit [pcm] audio synchronously, polling
+  /// [isCancelled] cooperatively and passing [abortFlagAddress] (if non-zero)
+  /// to native abort callbacks.
+  NativeVadOutput trimSilence(
+    Int16List pcm, {
+    required int sampleRateHz,
+    required bool enableNoiseSuppression,
+    required bool Function() isCancelled,
+    int abortFlagAddress = 0,
+  });
+
+  /// Releases model weights while keeping the driver reloadable.
+  void unload();
+
+  /// Permanently frees all native resources held by this driver.
+  void dispose();
+}
+
+/// Top-level or static factory creating a [NativeLlmDriver] in the worker.
 typedef NativeDriverFactory = NativeLlmDriver Function(String? libraryPath);
+
+/// Top-level or static factory creating a [NativeSttDriver] in the worker.
+typedef NativeSttDriverFactory = NativeSttDriver Function(String? libraryPath);
+
+/// Top-level or static factory creating a [NativeVadDriver] in the worker.
+typedef NativeVadDriverFactory = NativeVadDriver Function(String? libraryPath);
 
 // ---------------------------------------------------------------------------
 // Isolate Message Protocol
@@ -204,12 +322,80 @@ final class ValidateGrammarRequest extends WorkerRequest {
   final String grammarGbnf;
 }
 
-final class CancelLlmRequest extends WorkerRequest {
-  const CancelLlmRequest({required super.id});
-}
-
 final class UnloadLlmRequest extends WorkerRequest {
   const UnloadLlmRequest({required super.id});
+}
+
+final class LoadSttRequest extends WorkerRequest {
+  const LoadSttRequest({
+    required super.id,
+    required this.modelPath,
+    required this.cpuThreads,
+    required this.maxContextTokens,
+    required this.idleUnloadMs,
+    required this.maxUtteranceMs,
+    required this.minUtteranceMs,
+    required this.inferenceTimeoutMs,
+    required this.disableThinkingMode,
+  });
+
+  final String modelPath;
+  final int cpuThreads;
+  final int maxContextTokens;
+  final int idleUnloadMs;
+  final int maxUtteranceMs;
+  final int minUtteranceMs;
+  final int inferenceTimeoutMs;
+  final bool disableThinkingMode;
+}
+
+final class TranscribeSttRequest extends WorkerRequest {
+  const TranscribeSttRequest({
+    required super.id,
+    required this.pcm,
+    required this.sampleRateHz,
+    required this.forcedLanguage,
+  });
+
+  final Int16List pcm;
+  final int sampleRateHz;
+  final String? forcedLanguage;
+}
+
+final class UnloadSttRequest extends WorkerRequest {
+  const UnloadSttRequest({required super.id});
+}
+
+final class LoadVadRequest extends WorkerRequest {
+  const LoadVadRequest({
+    required super.id,
+    required this.modelPath,
+    required this.options,
+  });
+
+  final String modelPath;
+  final Map<String, Object?> options;
+}
+
+final class TrimSilenceVadRequest extends WorkerRequest {
+  const TrimSilenceVadRequest({
+    required super.id,
+    required this.pcm,
+    required this.sampleRateHz,
+    required this.enableNoiseSuppression,
+  });
+
+  final Int16List pcm;
+  final int sampleRateHz;
+  final bool enableNoiseSuppression;
+}
+
+final class UnloadVadRequest extends WorkerRequest {
+  const UnloadVadRequest({required super.id});
+}
+
+final class CancelLlmRequest extends WorkerRequest {
+  const CancelLlmRequest({required super.id});
 }
 
 final class DisposeWorkerRequest extends WorkerRequest {
@@ -244,6 +430,36 @@ final class WorkerGenerateResponse extends WorkerResponse {
   final bool cancelled;
 }
 
+final class WorkerSttResponse extends WorkerResponse {
+  const WorkerSttResponse({
+    required super.id,
+    required this.text,
+    required this.durationMicroseconds,
+    required this.language,
+    required this.averageConfidence,
+    required this.cancelled,
+  });
+
+  final String text;
+  final int durationMicroseconds;
+  final String? language;
+  final double? averageConfidence;
+  final bool cancelled;
+}
+
+final class WorkerVadResponse extends WorkerResponse {
+  const WorkerVadResponse({
+    required super.id,
+    required this.pcm,
+    required this.durationMicroseconds,
+    required this.cancelled,
+  });
+
+  final Int16List pcm;
+  final int durationMicroseconds;
+  final bool cancelled;
+}
+
 final class WorkerGrammarValidationResponse extends WorkerResponse {
   const WorkerGrammarValidationResponse({
     required super.id,
@@ -269,26 +485,34 @@ final class _WorkerInitMessage {
   const _WorkerInitMessage({
     required this.replyPort,
     required this.libraryPath,
+    required this.sttLibraryPath,
+    required this.vadLibraryPath,
     required this.abortFlagAddress,
     required this.driverFactory,
+    required this.sttDriverFactory,
+    required this.vadDriverFactory,
   });
 
   final SendPort replyPort;
   final String? libraryPath;
+  final String? sttLibraryPath;
+  final String? vadLibraryPath;
   final int abortFlagAddress;
-  final NativeDriverFactory driverFactory;
+  final NativeDriverFactory? driverFactory;
+  final NativeSttDriverFactory? sttDriverFactory;
+  final NativeVadDriverFactory? vadDriverFactory;
 }
 
 // ---------------------------------------------------------------------------
 // Worker Isolate Controller (Main Isolate Side)
 // ---------------------------------------------------------------------------
 
-/// Dedicated background Dart [Isolate] client executing native LLM operations
-/// off the Flutter UI thread.
+/// Dedicated background Dart [Isolate] client executing native LLM, STT, and
+/// VAD operations off the Flutter UI thread.
 ///
 /// Uses a native C-heap `Int32` abort flag shared by integer address between
 /// isolates so cooperative cancellation can interrupt a synchronous native
-/// `llama_decode` loop immediately without waiting for the worker's event loop.
+/// inference loop immediately without waiting for the worker's event loop.
 class NativeWorkerIsolate {
   NativeWorkerIsolate._({
     required ReceivePort receivePort,
@@ -306,10 +530,19 @@ class NativeWorkerIsolate {
     _errorSub = _errorPort.listen(_onWorkerUncaughtError);
   }
 
-  /// Spawns a new background worker isolate configured with [driverFactory].
+  /// Spawns a new background worker isolate configured with optional LLM, STT,
+  /// and VAD driver factories.
+  ///
+  /// Each driver is instantiated lazily inside the worker when its first
+  /// corresponding `load*` request arrives, allowing a single shared isolate to
+  /// host LLM, STT, and VAD backends independently.
   static Future<NativeWorkerIsolate> spawn({
-    required NativeDriverFactory driverFactory,
+    NativeDriverFactory? driverFactory,
+    NativeSttDriverFactory? sttDriverFactory,
+    NativeVadDriverFactory? vadDriverFactory,
     String? libraryPath,
+    String? sttLibraryPath,
+    String? vadLibraryPath,
   }) async {
     final receivePort = ReceivePort('voice_assistant_native_responses');
     final exitPort = ReceivePort('voice_assistant_native_exit');
@@ -333,8 +566,12 @@ class NativeWorkerIsolate {
         _WorkerInitMessage(
           replyPort: receivePort.sendPort,
           libraryPath: libraryPath,
+          sttLibraryPath: sttLibraryPath,
+          vadLibraryPath: vadLibraryPath,
           abortFlagAddress: abortFlag.address,
           driverFactory: driverFactory,
+          sttDriverFactory: sttDriverFactory,
+          vadDriverFactory: vadDriverFactory,
         ),
         onExit: exitPort.sendPort,
         onError: errorPort.sendPort,
@@ -391,7 +628,7 @@ class NativeWorkerIsolate {
   @visibleForTesting
   int get abortFlagAddress => _abortFlag.address;
 
-  /// Requests model loading inside the worker isolate.
+  /// Requests LLM model loading inside the worker isolate.
   Future<void> load(ModelBundlePaths paths, VoiceRuntimeConfig config) async {
     _resetAbortFlag();
     await _send(
@@ -417,12 +654,8 @@ class NativeWorkerIsolate {
     await _send(PreWarmLlmRequest(id: _allocateId()));
   }
 
-  /// Runs generation inside the worker isolate with optional cooperative
+  /// Runs LLM generation inside the worker isolate with optional cooperative
   /// [timeout].
-  ///
-  /// When [timeout] elapses, sets the shared native abort flag immediately and
-  /// enqueues [CancelLlmRequest] so native decoding exits promptly, then throws
-  /// [NativeEngineException] with [NativeEngineErrorCode.timeout].
   Future<NativeGenerateOutput> generate(
     LlmGenerationRequest request, {
     Duration? timeout,
@@ -430,40 +663,21 @@ class NativeWorkerIsolate {
     _ensureAlive();
     _resetAbortFlag();
     final requestId = _allocateId();
-    final future = _sendWithId(
-      requestId,
-      GenerateLlmRequest(
-        id: requestId,
-        prompt: request.prompt,
-        grammarGbnf: request.grammarGbnf,
-        maxTokens: request.maxTokens,
-        temperature: request.temperature,
+    final response = await _awaitWithTimeout(
+      requestId: requestId,
+      future: _sendWithId(
+        requestId,
+        GenerateLlmRequest(
+          id: requestId,
+          prompt: request.prompt,
+          grammarGbnf: request.grammarGbnf,
+          maxTokens: request.maxTokens,
+          temperature: request.temperature,
+        ),
       ),
+      timeout: timeout,
+      operationLabel: 'LLM generation',
     );
-
-    final WorkerResponse response;
-    if (timeout != null) {
-      try {
-        response = await future.timeout(
-          timeout,
-          onTimeout: () {
-            requestAbort();
-            // Do not await the cancelled response before surfacing the timeout,
-            // but keep the entry ignored when it eventually arrives.
-            _pending.remove(requestId);
-            throw NativeEngineException(
-              code: NativeEngineErrorCode.timeout,
-              message:
-                  'Native LLM generation exceeded timeout of ${timeout.inMilliseconds} ms.',
-            );
-          },
-        );
-      } on NativeEngineException {
-        rethrow;
-      }
-    } else {
-      response = await future;
-    }
 
     if (response is WorkerGenerateResponse) {
       return NativeGenerateOutput(
@@ -491,6 +705,137 @@ class NativeWorkerIsolate {
     return false;
   }
 
+  /// Requests STT model loading inside the worker isolate.
+  Future<void> loadStt(String modelPath, VoiceRuntimeConfig config) async {
+    _resetAbortFlag();
+    await _send(
+      LoadSttRequest(
+        id: _allocateId(),
+        modelPath: modelPath,
+        cpuThreads: config.cpuThreads,
+        maxContextTokens: config.maxContextTokens,
+        idleUnloadMs: config.idleUnloadAfter.inMilliseconds,
+        maxUtteranceMs: config.maxUtteranceDuration.inMilliseconds,
+        minUtteranceMs: config.minUtteranceDuration.inMilliseconds,
+        inferenceTimeoutMs: config.inferenceTimeout.inMilliseconds,
+        disableThinkingMode: config.disableThinkingMode,
+      ),
+    );
+  }
+
+  /// Runs STT transcription inside the worker isolate with optional
+  /// cooperative [timeout].
+  Future<NativeSttOutput> transcribe(
+    Int16List pcm, {
+    required int sampleRateHz,
+    String? forcedLanguage,
+    Duration? timeout,
+  }) async {
+    _ensureAlive();
+    _resetAbortFlag();
+    final requestId = _allocateId();
+    final response = await _awaitWithTimeout(
+      requestId: requestId,
+      future: _sendWithId(
+        requestId,
+        TranscribeSttRequest(
+          id: requestId,
+          pcm: pcm,
+          sampleRateHz: sampleRateHz,
+          forcedLanguage: forcedLanguage,
+        ),
+      ),
+      timeout: timeout,
+      operationLabel: 'STT transcription',
+    );
+
+    if (response is WorkerSttResponse) {
+      return NativeSttOutput(
+        text: response.text,
+        duration: Duration(microseconds: response.durationMicroseconds),
+        language: response.language,
+        averageConfidence: response.averageConfidence,
+        cancelled: response.cancelled,
+      );
+    }
+
+    throw NativeEngineException(
+      code: NativeEngineErrorCode.inferenceFailed,
+      message: 'Unexpected worker response type: ${response.runtimeType}.',
+    );
+  }
+
+  /// Unloads STT model weights inside the worker isolate.
+  Future<void> unloadStt() async {
+    if (_workerExited || _isDisposed) {
+      return;
+    }
+    await _send(UnloadSttRequest(id: _allocateId()));
+  }
+
+  /// Requests VAD model loading inside the worker isolate.
+  Future<void> loadVad(
+    String modelPath, {
+    Map<String, Object?> options = const <String, Object?>{},
+  }) async {
+    _resetAbortFlag();
+    await _send(
+      LoadVadRequest(
+        id: _allocateId(),
+        modelPath: modelPath,
+        options: Map<String, Object?>.unmodifiable(options),
+      ),
+    );
+  }
+
+  /// Runs VAD silence trimming inside the worker isolate with optional
+  /// cooperative [timeout].
+  Future<NativeVadOutput> trimSilence(
+    Int16List pcm, {
+    required int sampleRateHz,
+    required bool enableNoiseSuppression,
+    Duration? timeout,
+  }) async {
+    _ensureAlive();
+    _resetAbortFlag();
+    final requestId = _allocateId();
+    final response = await _awaitWithTimeout(
+      requestId: requestId,
+      future: _sendWithId(
+        requestId,
+        TrimSilenceVadRequest(
+          id: requestId,
+          pcm: pcm,
+          sampleRateHz: sampleRateHz,
+          enableNoiseSuppression: enableNoiseSuppression,
+        ),
+      ),
+      timeout: timeout,
+      operationLabel: 'VAD trimSilence',
+    );
+
+    if (response is WorkerVadResponse) {
+      return NativeVadOutput(
+        pcm: response.pcm,
+        duration: Duration(microseconds: response.durationMicroseconds),
+        cancelled: response.cancelled,
+      );
+    }
+
+    throw NativeEngineException(
+      code: NativeEngineErrorCode.inferenceFailed,
+      message: 'Unexpected worker response type: ${response.runtimeType}.',
+    );
+  }
+
+  /// Unloads VAD model weights inside the worker isolate.
+  Future<void> unloadVad() async {
+    if (_workerExited || _isDisposed) {
+      return;
+    }
+    await _send(UnloadVadRequest(id: _allocateId()));
+  }
+
   /// Signals cooperative cancellation to any active native inference call.
   ///
   /// Safe to call even while the worker isolate is blocked inside C code.
@@ -504,7 +849,7 @@ class NativeWorkerIsolate {
     }
   }
 
-  /// Unloads model weights and KV cache inside the worker isolate.
+  /// Unloads LLM model weights and KV cache inside the worker isolate.
   Future<void> unload() async {
     if (_workerExited || _isDisposed) {
       return;
@@ -559,6 +904,31 @@ class NativeWorkerIsolate {
       ),
     );
     await _cleanupPortsAndFlag();
+  }
+
+  Future<WorkerResponse> _awaitWithTimeout({
+    required int requestId,
+    required Future<WorkerResponse> future,
+    required Duration? timeout,
+    required String operationLabel,
+  }) async {
+    if (timeout == null) {
+      return future;
+    }
+    return future.timeout(
+      timeout,
+      onTimeout: () {
+        requestAbort();
+        // Do not await the cancelled response before surfacing the timeout;
+        // drop the late reply when it arrives.
+        _pending.remove(requestId);
+        throw NativeEngineException(
+          code: NativeEngineErrorCode.timeout,
+          message: 'Native $operationLabel exceeded timeout of '
+              '${timeout.inMilliseconds} ms.',
+        );
+      },
+    );
   }
 
   int _allocateId() => _nextRequestId++;
@@ -708,25 +1078,53 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
   final commandPort = ReceivePort('voice_assistant_native_commands');
   final abortFlag = Pointer<Int32>.fromAddress(init.abortFlagAddress);
 
-  final NativeLlmDriver driver;
-  try {
-    driver = init.driverFactory(init.libraryPath);
-  } on NativeEngineException catch (error) {
-    init.replyPort.send(
-      WorkerErrorResponse(id: 0, code: error.code, message: error.message),
-    );
-    commandPort.close();
-    return;
-  } catch (error) {
-    init.replyPort.send(
-      WorkerErrorResponse(
-        id: 0,
+  NativeLlmDriver? llmDriver;
+  NativeSttDriver? sttDriver;
+  NativeVadDriver? vadDriver;
+
+  NativeLlmDriver requireLlmDriver() {
+    final existing = llmDriver;
+    if (existing != null) {
+      return existing;
+    }
+    final factory = init.driverFactory;
+    if (factory == null) {
+      throw const NativeEngineException(
         code: NativeEngineErrorCode.libraryNotFound,
-        message: error.toString(),
-      ),
-    );
-    commandPort.close();
-    return;
+        message: 'No LLM driver factory configured for this worker isolate.',
+      );
+    }
+    return llmDriver = factory(init.libraryPath);
+  }
+
+  NativeSttDriver requireSttDriver() {
+    final existing = sttDriver;
+    if (existing != null) {
+      return existing;
+    }
+    final factory = init.sttDriverFactory;
+    if (factory == null) {
+      throw const NativeEngineException(
+        code: NativeEngineErrorCode.libraryNotFound,
+        message: 'No STT driver factory configured for this worker isolate.',
+      );
+    }
+    return sttDriver = factory(init.sttLibraryPath ?? init.libraryPath);
+  }
+
+  NativeVadDriver requireVadDriver() {
+    final existing = vadDriver;
+    if (existing != null) {
+      return existing;
+    }
+    final factory = init.vadDriverFactory;
+    if (factory == null) {
+      throw const NativeEngineException(
+        code: NativeEngineErrorCode.libraryNotFound,
+        message: 'No VAD driver factory configured for this worker isolate.',
+      );
+    }
+    return vadDriver = factory(init.vadLibraryPath ?? init.sttLibraryPath);
   }
 
   init.replyPort.send(commandPort.sendPort);
@@ -739,7 +1137,7 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
     try {
       switch (rawMessage) {
         case LoadLlmRequest():
-          driver.load(
+          requireLlmDriver().load(
             ModelBundlePaths(
               sttModelPath: rawMessage.sttModelPath,
               llmModelPath: rawMessage.llmModelPath,
@@ -761,10 +1159,17 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
           );
           init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
         case PreWarmLlmRequest():
-          driver.preWarm();
+          llmDriver?.preWarm();
           init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
         case GenerateLlmRequest():
-          final output = driver.generate(
+          final active = llmDriver;
+          if (active == null) {
+            throw const NativeEngineException(
+              code: NativeEngineErrorCode.notLoaded,
+              message: 'Cannot generate when LLM driver is not loaded.',
+            );
+          }
+          final output = active.generate(
             LlmGenerationRequest(
               prompt: rawMessage.prompt,
               grammarGbnf: rawMessage.grammarGbnf,
@@ -784,20 +1189,106 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
             ),
           );
         case ValidateGrammarRequest():
-          final isValid = driver.validateGrammar(rawMessage.grammarGbnf);
+          final active = llmDriver;
+          if (active == null) {
+            throw const NativeEngineException(
+              code: NativeEngineErrorCode.notLoaded,
+              message: 'Cannot validate grammar when LLM driver is not loaded.',
+            );
+          }
+          final isValid = active.validateGrammar(rawMessage.grammarGbnf);
           init.replyPort.send(
             WorkerGrammarValidationResponse(
               id: rawMessage.id,
               isValid: isValid,
             ),
           );
+        case UnloadLlmRequest():
+          llmDriver?.unload();
+          init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
+        case LoadSttRequest():
+          requireSttDriver().load(
+            rawMessage.modelPath,
+            VoiceRuntimeConfig(
+              cpuThreads: rawMessage.cpuThreads,
+              maxContextTokens: rawMessage.maxContextTokens,
+              idleUnloadAfter: Duration(milliseconds: rawMessage.idleUnloadMs),
+              maxUtteranceDuration:
+                  Duration(milliseconds: rawMessage.maxUtteranceMs),
+              minUtteranceDuration:
+                  Duration(milliseconds: rawMessage.minUtteranceMs),
+              inferenceTimeout:
+                  Duration(milliseconds: rawMessage.inferenceTimeoutMs),
+              disableThinkingMode: rawMessage.disableThinkingMode,
+            ),
+          );
+          init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
+        case TranscribeSttRequest():
+          final active = sttDriver;
+          if (active == null) {
+            throw const NativeEngineException(
+              code: NativeEngineErrorCode.notLoaded,
+              message: 'Cannot transcribe when STT driver is not loaded.',
+            );
+          }
+          final output = active.transcribe(
+            rawMessage.pcm,
+            sampleRateHz: rawMessage.sampleRateHz,
+            forcedLanguage: rawMessage.forcedLanguage,
+            isCancelled: () => abortFlag.value != 0,
+            abortFlagAddress: init.abortFlagAddress,
+          );
+          init.replyPort.send(
+            WorkerSttResponse(
+              id: rawMessage.id,
+              text: output.text,
+              durationMicroseconds: output.duration.inMicroseconds,
+              language: output.language,
+              averageConfidence: output.averageConfidence,
+              cancelled: output.cancelled,
+            ),
+          );
+        case UnloadSttRequest():
+          sttDriver?.unload();
+          init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
+        case LoadVadRequest():
+          requireVadDriver().load(
+            rawMessage.modelPath,
+            options: rawMessage.options,
+          );
+          init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
+        case TrimSilenceVadRequest():
+          final active = vadDriver;
+          if (active == null) {
+            throw const NativeEngineException(
+              code: NativeEngineErrorCode.notLoaded,
+              message: 'Cannot trim silence when VAD driver is not loaded.',
+            );
+          }
+          final output = active.trimSilence(
+            rawMessage.pcm,
+            sampleRateHz: rawMessage.sampleRateHz,
+            enableNoiseSuppression: rawMessage.enableNoiseSuppression,
+            isCancelled: () => abortFlag.value != 0,
+            abortFlagAddress: init.abortFlagAddress,
+          );
+          init.replyPort.send(
+            WorkerVadResponse(
+              id: rawMessage.id,
+              pcm: output.pcm,
+              durationMicroseconds: output.duration.inMicroseconds,
+              cancelled: output.cancelled,
+            ),
+          );
+        case UnloadVadRequest():
+          vadDriver?.unload();
+          init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
         case CancelLlmRequest():
           abortFlag.value = 1;
-        case UnloadLlmRequest():
-          driver.unload();
-          init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
         case DisposeWorkerRequest():
-          driver.dispose();
+          llmDriver?.dispose();
+          sttDriver?.dispose();
+          vadDriver?.dispose();
           init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
           commandPort.close();
       }
