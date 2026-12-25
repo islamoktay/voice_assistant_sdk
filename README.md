@@ -24,6 +24,10 @@ dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistan
 - **Domain-agnostic contracts:** Host apps register their own per-screen action schemas, entity resolvers/normalizers, PII redaction denylists, and UI confirmation flows.
 - **Human-in-the-loop safety:** Emits draft action events (`VoiceActionDraft`), low-confidence candidates (`VoiceLowConfidence`), or rejections (`VoiceRejected`) — never commits state autonomously.
 
+## Autonomous Workflow
+
+This repo uses a self-contained, contextless task queue in [`TODO.md`](TODO.md) with agent instructions in [`AGENTS.md`](AGENTS.md). In any fresh session, simply say **"do next"** to implement, verify, log, commit, and push the next unchecked task.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
