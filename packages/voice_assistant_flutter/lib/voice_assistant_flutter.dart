@@ -4,5 +4,6 @@ library;
 export 'package:voice_assistant_core/voice_assistant_core.dart';
 
 export 'src/audio/platform_audio_input_adapter.dart';
+export 'src/hardware/ptt_hardware_trigger.dart';
 export 'src/voice_assistant_controller.dart';
 export 'src/widgets/push_to_talk_button.dart';
