@@ -51,6 +51,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • 448ec70 • T00: Initialized Dart 3.6 Pub Workspace (voice_assistant_core + voice_assistant_flutter), contracts, tests, and private GitHub repo.`
 - `2026-12-25 • T01 • Added VadEngine, SttEngine, LlmEngine interfaces and Qwen3 PromptTemplateFormatter.`
 - `2026-12-25 • T02 • Added CompiledScreenGrammar, SchemaGbnfCompiler (JSON Schema subset + SIP builder + regex-to-GBNF + reject_action fallback), and unit tests.`
+- `2026-12-25 • T03 • Added Tier1RouteMatch, Tier1IntentRouter (case-insensitive normalized regex with named captures, Levenshtein literal fuzzy matcher, Turkish/English Unicode & apostrophe normalization), and unit tests.`
 
 ## Task Queue
 
@@ -94,7 +95,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_core && dart test)`
   - **Commit:** `feat(core): implement dynamic SchemaGbnfCompiler and SIP builder`
 
-- [ ] **T03 `[SOFTWARE]` — `Tier1IntentRouter` Fast Path**
+- [x] **T03 `[SOFTWARE]` — `Tier1IntentRouter` Fast Path**
   - **Depends on:** `T00`
   - **Files:**
     - Create `packages/voice_assistant_core/lib/src/routing/tier1_intent_router.dart`
