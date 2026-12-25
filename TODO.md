@@ -50,6 +50,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 
 - `2026-12-25 • 448ec70 • T00: Initialized Dart 3.6 Pub Workspace (voice_assistant_core + voice_assistant_flutter), contracts, tests, and private GitHub repo.`
 - `2026-12-25 • T01 • Added VadEngine, SttEngine, LlmEngine interfaces and Qwen3 PromptTemplateFormatter.`
+- `2026-12-25 • T02 • Added CompiledScreenGrammar, SchemaGbnfCompiler (JSON Schema subset + SIP builder + regex-to-GBNF + reject_action fallback), and unit tests.`
 
 ## Task Queue
 
@@ -73,7 +74,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_core && dart test)`
   - **Commit:** `feat(core): add native engine interfaces and Qwen3 prompt formatter`
 
-- [ ] **T02 `[SOFTWARE]` — Dynamic `SchemaGbnfCompiler` & Schema-in-Prompt Builder**
+- [x] **T02 `[SOFTWARE]` — Dynamic `SchemaGbnfCompiler` & Schema-in-Prompt Builder**
   - **Depends on:** `T01`
   - **Files:**
     - Create `packages/voice_assistant_core/lib/src/grammar/schema_gbnf_compiler.dart`
