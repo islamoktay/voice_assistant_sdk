@@ -39,7 +39,7 @@ final class LlamaMemory extends Opaque {}
 /// Opaque handle to `struct llama_adapter_lora`.
 final class LlamaAdapterLora extends Opaque {}
 
-/// Mirror of `struct llama_model_params` in stock `include/llama.h`.
+/// Mirror of `struct llama_model_params` in stock `include/llama.h` (1.2.0+).
 final class LlamaModelParams extends Struct {
   external Pointer<Pointer<Void>> devices;
   external Pointer<Void> tensorBuftOverrides;
@@ -49,6 +49,12 @@ final class LlamaModelParams extends Struct {
 
   @Int32()
   external int splitMode;
+
+  @Int32()
+  external int loadMode;
+
+  @Int32()
+  external int lazyMode;
 
   @Int32()
   external int mainGpu;
@@ -62,16 +68,22 @@ final class LlamaModelParams extends Struct {
   external bool vocabOnly;
 
   @Bool()
-  external bool useMmap;
-
-  @Bool()
-  external bool useMlock;
-
-  @Bool()
   external bool checkTensors;
+
+  @Bool()
+  external bool useExtraBufts;
+
+  @Bool()
+  external bool noHost;
+
+  @Bool()
+  external bool noAlloc;
+
+  @Bool()
+  external bool loadMtp;
 }
 
-/// Mirror of `struct llama_context_params` in stock `include/llama.h`.
+/// Mirror of `struct llama_context_params` in stock `include/llama.h` (1.2.0+).
 final class LlamaContextParams extends Struct {
   @Uint32()
   external int nCtx;
@@ -85,11 +97,23 @@ final class LlamaContextParams extends Struct {
   @Uint32()
   external int nSeqMax;
 
+  @Uint32()
+  external int nRsSeq;
+
+  @Uint32()
+  external int nOutputsMax;
+
+  @Uint32()
+  external int nOutputsMaxPerSeq;
+
   @Int32()
   external int nThreads;
 
   @Int32()
   external int nThreadsBatch;
+
+  @Int32()
+  external int ctxType;
 
   @Int32()
   external int ropeScalingType;
@@ -99,6 +123,9 @@ final class LlamaContextParams extends Struct {
 
   @Int32()
   external int attentionType;
+
+  @Int32()
+  external int flashAttnType;
 
   @Float()
   external double ropeFreqBase;
@@ -121,9 +148,6 @@ final class LlamaContextParams extends Struct {
   @Uint32()
   external int yarnOrigCtx;
 
-  @Float()
-  external double defragThold;
-
   external Pointer<Void> cbEval;
   external Pointer<Void> cbEvalUserData;
 
@@ -132,6 +156,12 @@ final class LlamaContextParams extends Struct {
 
   @Int32()
   external int typeV;
+
+  @Size()
+  external int moeCacheSize;
+
+  @Float()
+  external double moeCacheCpuShare;
 
   external Pointer<NativeFunction<Bool Function(Pointer<Void>)>> abortCallback;
   external Pointer<Void> abortCallbackUserData;
@@ -143,9 +173,6 @@ final class LlamaContextParams extends Struct {
   external bool offloadKqv;
 
   @Bool()
-  external bool flashAttn;
-
-  @Bool()
   external bool noPerf;
 
   @Bool()
@@ -153,6 +180,16 @@ final class LlamaContextParams extends Struct {
 
   @Bool()
   external bool swaFull;
+
+  @Bool()
+  external bool kvUnified;
+
+  external Pointer<Void> samplers;
+
+  @Size()
+  external int nSamplers;
+
+  external Pointer<LlamaContext> ctxOther;
 }
 
 /// Mirror of `struct llama_batch` in stock `include/llama.h`.
@@ -345,9 +382,6 @@ typedef _LlamaSamplerSampleDart = int Function(
   int,
 );
 
-typedef _LlamaSamplerAcceptNative = Void Function(Pointer<LlamaSampler>, Int32);
-typedef _LlamaSamplerAcceptDart = void Function(Pointer<LlamaSampler>, int);
-
 typedef _LlamaSamplerFreeNative = Void Function(Pointer<LlamaSampler>);
 typedef _LlamaSamplerFreeDart = void Function(Pointer<LlamaSampler>);
 
@@ -372,6 +406,19 @@ typedef _LlamaSetAdapterLoraDart = int Function(
   Pointer<LlamaContext>,
   Pointer<LlamaAdapterLora>,
   double,
+);
+
+typedef _LlamaSetAdaptersLoraNative = Int32 Function(
+  Pointer<LlamaContext>,
+  Pointer<Pointer<LlamaAdapterLora>>,
+  Size,
+  Pointer<Float>,
+);
+typedef _LlamaSetAdaptersLoraDart = int Function(
+  Pointer<LlamaContext>,
+  Pointer<Pointer<LlamaAdapterLora>>,
+  int,
+  Pointer<Float>,
 );
 
 // ---------------------------------------------------------------------------
@@ -677,8 +724,6 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
           _LlamaSamplerInitDistDart>('llama_sampler_init_dist');
       _samplerSample = library.lookupFunction<_LlamaSamplerSampleNative,
           _LlamaSamplerSampleDart>('llama_sampler_sample');
-      _samplerAccept = library.lookupFunction<_LlamaSamplerAcceptNative,
-          _LlamaSamplerAcceptDart>('llama_sampler_accept');
       _samplerFree = library.lookupFunction<_LlamaSamplerFreeNative,
           _LlamaSamplerFreeDart>('llama_sampler_free');
     } catch (error) {
@@ -723,6 +768,10 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
         ? library.lookupFunction<_LlamaSetAdapterLoraNative,
             _LlamaSetAdapterLoraDart>('llama_set_adapter_lora')
         : null;
+    _setAdaptersLora = library.providesSymbol('llama_set_adapters_lora')
+        ? library.lookupFunction<_LlamaSetAdaptersLoraNative,
+            _LlamaSetAdaptersLoraDart>('llama_set_adapters_lora')
+        : null;
 
     _backendInit();
   }
@@ -751,7 +800,6 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
   late final _LlamaSamplerInitTempDart _samplerInitTemp;
   late final _LlamaSamplerInitDistDart _samplerInitDist;
   late final _LlamaSamplerSampleDart _samplerSample;
-  late final _LlamaSamplerAcceptDart _samplerAccept;
   late final _LlamaSamplerFreeDart _samplerFree;
 
   late final _LlamaGetMemoryDart? _getMemory;
@@ -761,6 +809,7 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
   late final _LlamaAdapterLoraInitDart? _adapterLoraInit;
   late final _LlamaAdapterLoraFreeDart? _adapterLoraFree;
   late final _LlamaSetAdapterLoraDart? _setAdapterLora;
+  late final _LlamaSetAdaptersLoraDart? _setAdaptersLora;
 
   static final Pointer<NativeFunction<Bool Function(Pointer<Void>)>>
       _abortCallbackPtr = Pointer.fromFunction<Bool Function(Pointer<Void>)>(
@@ -812,8 +861,8 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
     try {
       final modelParams = _modelDefaultParams();
       modelParams.nGpuLayers = 0;
-      modelParams.useMmap = true;
-      modelParams.useMlock = false;
+      // LLAMA_LOAD_MODE_MMAP = 1 (memory-map stock GGUF weights without mlock).
+      modelParams.loadMode = 1;
 
       _model = _modelLoadFromFile(modelPathPtr, modelParams);
       if (_model == nullptr) {
@@ -847,7 +896,8 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
       if (loraPath != null) {
         final initLora = _adapterLoraInit;
         final setLora = _setAdapterLora;
-        if (initLora == null || setLora == null) {
+        final setLoras = _setAdaptersLora;
+        if (initLora == null || (setLora == null && setLoras == null)) {
           throw const NativeEngineException(
             code: NativeEngineErrorCode.symbolMissing,
             message: 'Loaded llama.cpp library does not expose LoRA APIs.',
@@ -862,11 +912,25 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
               message: 'Failed to load LoRA adapter "$loraPath".',
             );
           }
-          final status = setLora(_context, _loraAdapter, 1.0);
+          final int status;
+          if (setLoras != null) {
+            final adaptersPtr = calloc<Pointer<LlamaAdapterLora>>(1);
+            final scalesPtr = calloc<Float>(1);
+            try {
+              adaptersPtr.value = _loraAdapter;
+              scalesPtr.value = 1.0;
+              status = setLoras(_context, adaptersPtr, 1, scalesPtr);
+            } finally {
+              calloc.free(adaptersPtr);
+              calloc.free(scalesPtr);
+            }
+          } else {
+            status = setLora!(_context, _loraAdapter, 1.0);
+          }
           if (status != 0) {
             throw NativeEngineException(
               code: NativeEngineErrorCode.modelLoadFailed,
-              message: 'llama_set_adapter_lora failed with status $status.',
+              message: 'llama_set_adapters_lora failed with status $status.',
             );
           }
         } finally {
@@ -1077,7 +1141,9 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
         if (_vocabIsEog(_vocab, nextToken)) {
           break;
         }
-        _samplerAccept(samplerChain, nextToken);
+        // Note: llama_sampler_sample() already calls llama_sampler_accept()
+        // internally in stock llama.cpp; accepting a second time corrupts the
+        // GBNF grammar stack.
 
         final pieceLen = _tokenToPiece(
           _vocab,

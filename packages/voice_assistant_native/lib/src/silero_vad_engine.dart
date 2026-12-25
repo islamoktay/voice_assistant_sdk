@@ -397,6 +397,10 @@ typedef _WhisperVadFreeDart = void Function(Pointer<WhisperVadContext>);
 /// inside the background worker isolate.
 NativeVadDriver createWhisperCppVadDriver(String? libraryPath) {
   final lib = WhisperCppLibraryResolver.open(explicitPath: libraryPath);
+  WhisperCppLibraryResolver.ensureGgmlBackendsLoaded(
+    lib,
+    explicitWhisperPath: libraryPath,
+  );
   return WhisperCppSileroVadDriver(lib);
 }
 

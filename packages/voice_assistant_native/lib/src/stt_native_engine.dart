@@ -371,6 +371,70 @@ final class WhisperCppLibraryResolver {
     return defaultLibraryName();
   }
 
+  static bool _ggmlBackendsLoaded = false;
+
+  /// Calls `ggml_backend_load_all()` once when dynamic `ggml` backends are used
+  /// (e.g. Homebrew `ggml` 1.3.0 paired with standalone `whisper.cpp` 1.9.6).
+  ///
+  /// Safe to call repeatedly; silently returns when the symbol is unavailable
+  /// (such as statically linked builds that do not ship plugin backends).
+  static void ensureGgmlBackendsLoaded(
+    DynamicLibrary whisperLibrary, {
+    String? explicitWhisperPath,
+  }) {
+    if (_ggmlBackendsLoaded) {
+      return;
+    }
+
+    DynamicLibrary? candidate;
+    if (whisperLibrary.providesSymbol('ggml_backend_load_all')) {
+      candidate = whisperLibrary;
+    } else if (DynamicLibrary.process()
+        .providesSymbol('ggml_backend_load_all')) {
+      candidate = DynamicLibrary.process();
+    } else {
+      final ggmlName = Platform.isMacOS
+          ? 'libggml.dylib'
+          : (Platform.isAndroid || Platform.isLinux ? 'libggml.so' : null);
+      if (ggmlName != null) {
+        final pathsToTry = <String>[];
+        if (explicitWhisperPath != null &&
+            explicitWhisperPath.trim().isNotEmpty) {
+          final parentDir = File(explicitWhisperPath.trim()).parent.path;
+          pathsToTry.add('$parentDir${Platform.pathSeparator}$ggmlName');
+        }
+        pathsToTry.add(ggmlName);
+
+        for (final path in pathsToTry) {
+          try {
+            final lib = DynamicLibrary.open(path);
+            if (lib.providesSymbol('ggml_backend_load_all')) {
+              candidate = lib;
+              break;
+            }
+          } catch (_) {
+            // Try next candidate path.
+          }
+        }
+      }
+    }
+
+    if (candidate == null) {
+      return;
+    }
+
+    try {
+      final loadAll =
+          candidate.lookupFunction<Void Function(), void Function()>(
+        'ggml_backend_load_all',
+      );
+      loadAll();
+      _ggmlBackendsLoaded = true;
+    } catch (_) {
+      // Do not fail initialization if dynamic backend probing is unsupported.
+    }
+  }
+
   /// Opens the stock `whisper.cpp` [DynamicLibrary], throwing a typed
   /// [NativeEngineException] with [NativeEngineErrorCode.libraryNotFound] on
   /// failure.
@@ -455,6 +519,10 @@ bool _whisperAbortCallback(Pointer<Void> userData) {
 /// the background worker isolate.
 NativeSttDriver createWhisperCppSttDriver(String? libraryPath) {
   final lib = WhisperCppLibraryResolver.open(explicitPath: libraryPath);
+  WhisperCppLibraryResolver.ensureGgmlBackendsLoaded(
+    lib,
+    explicitWhisperPath: libraryPath,
+  );
   return WhisperCppNativeSttDriver(lib);
 }
 
@@ -679,7 +747,10 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
       params.printRealtime = false;
       params.printTimestamps = false;
       params.language = langPtr;
-      params.detectLanguage = normalizedLang == null;
+      // In whisper.cpp, setting detect_language = true stops right after
+      // language identification without decoding text. Passing language="auto"
+      // with detect_language = false performs auto-detection AND transcription.
+      params.detectLanguage = false;
       params.temperature = 0.0;
       params.vad = false;
 
