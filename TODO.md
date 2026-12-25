@@ -59,6 +59,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T12 • Added opt-in PttHardwareTrigger, PttHardwareEvent, PttHardwareEventSource, EventChannelPttHardwareEventSource (Android Active Key / Bluetooth headset PTT with repeat debouncing and cross-source hold protection), handleKeyEvent adapter, and unit tests.`
 - `2026-12-25 • T13 • Added GlanceAndTapDraftSheet, LowConfidenceQuickPickChips, and VoiceRejectedRetryBar HITL widgets with accessibility semantics, exports, and widget tests.`
 - `2026-12-25 • T14 • Added standalone examples/airline_crew_demo reference app with airline action registry, TurkishSuffixStemmer catering SKU resolver, seat/location + qty>20 validator, manifest PII redactor, HITL UI flow, and unit/widget/boundary tests.`
+- `2026-12-25 • T15 • Added CorrectionDelta.id, TelemetryStore.markSynced, VoiceAssistantSdk.refreshCatalog fast-loop hook, SqlCipherTelemetryStore with injectable DB/key-provider adapters, 7-day TTL purge, chunked post-upload delete, mandatory PII redaction before write, and unit tests.`
 
 ## Task Queue
 
@@ -337,7 +338,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd examples/airline_crew_demo && flutter pub get && dart analyze --fatal-infos && flutter test)`
   - **Commit:** `feat(example): wire native FFI engines into airline_crew_demo`
 
-- [ ] **T15 `[SOFTWARE]` — Encrypted Telemetry Store & Fast-Loop Catalog Refresh**
+- [x] **T15 `[SOFTWARE]` — Encrypted Telemetry Store & Fast-Loop Catalog Refresh**
   - **Depends on:** `T04`, `T05`
   - **Files:**
     - Update `packages/voice_assistant_core/lib/src/contracts/telemetry_store.dart`

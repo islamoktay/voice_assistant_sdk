@@ -97,6 +97,10 @@ class FuzzyCatalogEntityResolver implements EntityResolver {
   };
 
   /// Replaces the indexed catalog atomically (for Fast Loop live refresh).
+  ///
+  /// Hosts orchestrating through `VoiceAssistantSdk` can also invoke
+  /// `VoiceAssistantSdk.refreshCatalog` to trigger this update after syncing
+  /// a new catalog snapshot.
   void updateCatalog(List<CatalogEntry> entries) {
     final indexed = <_IndexedCatalogEntry>[];
     for (final entry in entries) {

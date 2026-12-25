@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
@@ -18,6 +19,7 @@ import 'engines/stt_engine.dart';
 import 'engines/vad_engine.dart';
 import 'events/voice_event.dart';
 import 'grammar/schema_gbnf_compiler.dart';
+import 'normalizers/fuzzy_catalog_entity_resolver.dart';
 import 'routing/tier1_intent_router.dart';
 
 /// Outcome returned by a host [ActionValidator] before emitting a draft.
@@ -108,6 +110,8 @@ class VoiceAssistantSdk {
   }
 
   static const String _globalScreenId = '__global__';
+  static final math.Random _secureRandom = math.Random.secure();
+  static int _nextDeltaSequence = 0;
 
   /// Resolves local filesystem paths for STT, LLM, VAD, and optional LoRA weights.
   final ModelProvider modelProvider;
@@ -381,27 +385,61 @@ class VoiceAssistantSdk {
     }
   }
 
+  /// Refreshes the active catalog for Fast-Loop entity normalization without
+  /// model retraining or SDK re-initialization.
+  ///
+  /// When [entityResolver] is a [FuzzyCatalogEntityResolver], its pre-normalized
+  /// index is replaced atomically via [FuzzyCatalogEntityResolver.updateCatalog]
+  /// and this method returns `true`. Returns `false` when no
+  /// [FuzzyCatalogEntityResolver] is configured.
+  ///
+  /// Hosts implementing a custom [EntityResolver] should update their resolver
+  /// directly when syncing new catalog snapshots (e.g., after ground sync).
+  bool refreshCatalog(List<CatalogEntry> entries) {
+    _ensureNotDisposed();
+    final resolver = entityResolver;
+    if (resolver is FuzzyCatalogEntityResolver) {
+      resolver.updateCatalog(entries);
+      return true;
+    }
+    return false;
+  }
+
   /// Redacts [rawTranscript] using [piiRedactor] before writing a confirmed
   /// [CorrectionDelta] to [telemetryStore].
+  ///
+  /// Generates a unique [CorrectionDelta.id] when [id] is omitted.
   Future<void> recordConfirmedDelta({
     required String module,
     required String rawTranscript,
     required Map<String, Object?> predictedAction,
     required Map<String, Object?> actualAction,
     required String deltaType,
+    String? id,
     DateTime? recordedAt,
   }) async {
     _ensureNotDisposed();
+    final timestamp = (recordedAt ?? DateTime.now()).toUtc();
+    final deltaId =
+        (id != null && id.isNotEmpty) ? id : _generateDeltaId(timestamp);
     final redacted = piiRedactor.redact(rawTranscript);
     final delta = CorrectionDelta(
+      id: deltaId,
       module: module,
       redactedTranscript: redacted,
       predictedAction: _deepFreezeMap(predictedAction),
       actualAction: _deepFreezeMap(actualAction),
       deltaType: deltaType,
-      recordedAt: (recordedAt ?? DateTime.now()).toUtc(),
+      recordedAt: timestamp,
     );
     await telemetryStore.recordDelta(delta);
+  }
+
+  static String _generateDeltaId(DateTime timestampUtc) {
+    final seq = _nextDeltaSequence++;
+    final nonce =
+        _secureRandom.nextInt(1 << 32).toRadixString(16).padLeft(8, '0');
+    return 'delta_${timestampUtc.microsecondsSinceEpoch}_${seq}_$nonce';
   }
 
   /// Releases audio and inference resources and closes the event stream.

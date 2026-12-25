@@ -204,6 +204,15 @@ class InMemoryTelemetryStore implements TelemetryStore {
       List<CorrectionDelta>.unmodifiable(_deltas);
 
   @override
+  Future<void> markSynced(List<String> deltaIds) async {
+    if (deltaIds.isEmpty) {
+      return;
+    }
+    final synced = deltaIds.toSet();
+    _deltas.removeWhere((CorrectionDelta delta) => synced.contains(delta.id));
+  }
+
+  @override
   Future<void> purgeExpired() async {
     final cutoff = DateTime.now().toUtc().subtract(const Duration(days: 7));
     _deltas.removeWhere(

@@ -5,13 +5,18 @@ import 'package:meta/meta.dart';
 class CorrectionDelta {
   /// Creates a correction delta record.
   const CorrectionDelta({
+    required this.id,
     required this.module,
     required this.redactedTranscript,
     required this.predictedAction,
     required this.actualAction,
     required this.deltaType,
     required this.recordedAt,
-  });
+  }) : assert(id != '', 'CorrectionDelta.id must be non-empty');
+
+  /// Unique identifier for this delta record, used for idempotent sync and
+  /// immediate deletion in [TelemetryStore.markSynced].
+  final String id;
 
   /// Screen or module identifier where the interaction occurred.
   final String module;
@@ -40,6 +45,10 @@ abstract interface class TelemetryStore {
   /// Returns unsynced deltas queued for the next ground-sync upload.
   Future<List<CorrectionDelta>> pendingDeltas();
 
+  /// Deletes the deltas identified by [deltaIds] immediately after a confirmed
+  /// ground-sync upload.
+  Future<void> markSynced(List<String> deltaIds);
+
   /// Deletes expired unsynced deltas (e.g., past the 7-day TTL).
   Future<void> purgeExpired();
 }
@@ -55,6 +64,9 @@ class NoOpTelemetryStore implements TelemetryStore {
   @override
   Future<List<CorrectionDelta>> pendingDeltas() async =>
       const <CorrectionDelta>[];
+
+  @override
+  Future<void> markSynced(List<String> deltaIds) async {}
 
   @override
   Future<void> purgeExpired() async {}

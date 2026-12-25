@@ -166,6 +166,7 @@ class _FakeLlmEngine implements LlmEngine {
 
 class _RecordingTelemetryStore implements TelemetryStore {
   final List<CorrectionDelta> deltas = <CorrectionDelta>[];
+  final List<String> syncedIds = <String>[];
 
   @override
   Future<void> recordDelta(CorrectionDelta delta) async {
@@ -175,6 +176,13 @@ class _RecordingTelemetryStore implements TelemetryStore {
   @override
   Future<List<CorrectionDelta>> pendingDeltas() async =>
       List<CorrectionDelta>.unmodifiable(deltas);
+
+  @override
+  Future<void> markSynced(List<String> deltaIds) async {
+    syncedIds.addAll(deltaIds);
+    final ids = deltaIds.toSet();
+    deltas.removeWhere((CorrectionDelta delta) => ids.contains(delta.id));
+  }
 
   @override
   Future<void> purgeExpired() async {}
@@ -1289,11 +1297,104 @@ void main() {
 
       expect(store.deltas, hasLength(1));
       final delta = store.deltas.single;
+      expect(delta.id, isNotEmpty);
       expect(delta.redactedTranscript, isNot(contains('Ahmet Yılmaz')));
       expect(delta.redactedTranscript, isNot(contains('AB9XY2')));
       expect(delta.redactedTranscript, contains("[NAME_REDACTED]'a"));
       expect(delta.redactedTranscript, contains('[REF_REDACTED]'));
       expect(delta.recordedAt.isUtc, isTrue);
+    });
+
+    test('assigns unique ids and supports explicit id and markSynced',
+        () async {
+      final store = _RecordingTelemetryStore();
+      final sdk = VoiceAssistantSdk(
+        modelProvider: const FileSystemModelProvider(paths: defaultPaths),
+        actionRegistry: InMemoryActionRegistry(),
+        telemetryStore: store,
+        validateModelFiles: false,
+      );
+      addTearDown(sdk.dispose);
+
+      await sdk.recordConfirmedDelta(
+        module: 'orders',
+        rawTranscript: 'one water',
+        predictedAction: const <String, Object?>{'quantity': 1},
+        actualAction: const <String, Object?>{'quantity': 1},
+        deltaType: 'ACCEPTED',
+      );
+      await sdk.recordConfirmedDelta(
+        module: 'orders',
+        rawTranscript: 'two waters',
+        predictedAction: const <String, Object?>{'quantity': 1},
+        actualAction: const <String, Object?>{'quantity': 2},
+        deltaType: 'VALUE_CORRECTION',
+      );
+      await sdk.recordConfirmedDelta(
+        id: 'explicit-id-42',
+        module: 'orders',
+        rawTranscript: 'three waters',
+        predictedAction: const <String, Object?>{'quantity': 2},
+        actualAction: const <String, Object?>{'quantity': 3},
+        deltaType: 'VALUE_CORRECTION',
+      );
+
+      final ids = store.deltas.map((CorrectionDelta d) => d.id).toList();
+      expect(ids.toSet(), hasLength(3));
+      expect(ids.last, equals('explicit-id-42'));
+
+      await store.markSynced(<String>[ids.first, 'explicit-id-42']);
+      final remaining = await store.pendingDeltas();
+      expect(remaining, hasLength(1));
+      expect(remaining.single.id, equals(ids[1]));
+
+      const noOp = NoOpTelemetryStore();
+      await noOp.markSynced(<String>['any']);
+      expect(await noOp.pendingDeltas(), isEmpty);
+    });
+
+    test('refreshCatalog updates FuzzyCatalogEntityResolver live', () async {
+      final resolver = FuzzyCatalogEntityResolver(
+        entries: const <CatalogEntry>[
+          CatalogEntry(id: 'ITEM_OLD', displayLabel: 'Sparkling Water'),
+        ],
+      );
+      final sdk = VoiceAssistantSdk(
+        modelProvider: const FileSystemModelProvider(paths: defaultPaths),
+        actionRegistry: InMemoryActionRegistry(),
+        entityResolver: resolver,
+        validateModelFiles: false,
+      );
+      addTearDown(sdk.dispose);
+
+      final updated = sdk.refreshCatalog(const <CatalogEntry>[
+        CatalogEntry(id: 'ITEM_NEW', displayLabel: 'Green Tea'),
+      ]);
+      expect(updated, isTrue);
+
+      final newMatch = await resolver.resolve(
+        field: 'item_name',
+        rawValue: 'Green Tea',
+      );
+      expect(newMatch.isHighConfidence, isTrue);
+      expect(newMatch.resolvedId, equals('ITEM_NEW'));
+
+      final oldMatch = await resolver.resolve(
+        field: 'item_name',
+        rawValue: 'Sparkling Water',
+      );
+      expect(oldMatch.isHighConfidence, isFalse);
+
+      final sdkWithoutResolver = VoiceAssistantSdk(
+        modelProvider: const FileSystemModelProvider(paths: defaultPaths),
+        actionRegistry: InMemoryActionRegistry(),
+        validateModelFiles: false,
+      );
+      addTearDown(sdkWithoutResolver.dispose);
+      expect(
+        sdkWithoutResolver.refreshCatalog(const <CatalogEntry>[]),
+        isFalse,
+      );
     });
   });
 }
