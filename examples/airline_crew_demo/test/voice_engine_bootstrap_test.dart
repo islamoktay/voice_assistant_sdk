@@ -214,6 +214,54 @@ void main() {
       expect(bundle.llmModelPath, equals(llmFile.path));
       expect(bundle.vadModelPath, equals(vadFile.path));
     });
+
+    test(
+        'forwards forcedLanguage, sttInitialPrompt, and useGpu into '
+        'VoiceRuntimeConfig and normalizes blanks', () {
+      final configured = NativeModelConfig(
+        sttModelPath: sttFile.path,
+        llmModelPath: llmFile.path,
+        forcedLanguage: 'tr',
+        sttInitialPrompt: 'Cabin crew commands: seat 14A, kahve.',
+        useGpu: true,
+      ).toRuntimeConfig();
+      expect(configured.forcedLanguage, equals('tr'));
+      expect(
+        configured.sttInitialPrompt,
+        equals('Cabin crew commands: seat 14A, kahve.'),
+      );
+      expect(configured.useGpu, isTrue);
+
+      final blankNormalized = NativeModelConfig(
+        sttModelPath: sttFile.path,
+        llmModelPath: llmFile.path,
+        forcedLanguage: '   ',
+        sttInitialPrompt: '',
+      ).toRuntimeConfig();
+      expect(blankNormalized.forcedLanguage, isNull);
+      expect(blankNormalized.sttInitialPrompt, isNull);
+      expect(blankNormalized.useGpu, isFalse);
+    });
+  });
+
+  group('AirlineActionRegistry bounds', () {
+    test('sets maxItems on create_order orders (6) and items (8)', () {
+      final registry = createAirlineActionRegistry();
+      final orderSchema =
+          registry.actionsForScreen(AirlineScreenIds.order).firstWhere(
+                (ActionSchema action) =>
+                    action.name == AirlineToolNames.createOrder,
+              );
+      final props =
+          orderSchema.parametersSchema['properties']! as Map<String, Object?>;
+      final orders = props['orders']! as Map<String, Object?>;
+      final orderObj = orders['items']! as Map<String, Object?>;
+      final orderObjProps = orderObj['properties']! as Map<String, Object?>;
+      final items = orderObjProps['items']! as Map<String, Object?>;
+
+      expect(orders['maxItems'], equals(6));
+      expect(items['maxItems'], equals(8));
+    });
   });
 
   group('bootstrapAirlineVoiceSession', () {
@@ -326,6 +374,143 @@ void main() {
       expect(session.sttEngine, isA<SttNativeEngine>());
       expect(session.vadEngine, isNull);
     });
+
+    test('shares caller-provided NativeWorkerIsolate across native engines',
+        () async {
+      final worker = await NativeWorkerIsolate.spawn(
+        driverFactory: _fakeLlmDriverFactory,
+        sttDriverFactory: _fakeSttDriverFactory,
+        vadDriverFactory: _fakeVadDriverFactory,
+      );
+      addTearDown(worker.dispose);
+
+      final config = NativeModelConfig(
+        sttModelPath: sttFile.path,
+        llmModelPath: llmFile.path,
+        vadModelPath: vadFile.path,
+      );
+      final session = bootstrapAirlineVoiceSession(
+        profile: VoiceEngineProfile.nativeOnDevice,
+        nativeConfig: config,
+        sharedWorker: worker,
+        llamaDriverFactory: _fakeLlmDriverFactory,
+        sttDriverFactory: _fakeSttDriverFactory,
+        vadDriverFactory: _fakeVadDriverFactory,
+      );
+
+      expect(session.sharedWorker, same(worker));
+      expect(session.engineBundle, isNull);
+
+      final events = <VoiceEvent>[];
+      final sub = session.controller.sdk.events.listen((VoiceEvent event) {
+        if (event is! VoiceStateChanged) {
+          events.add(event);
+        }
+      });
+      await session.controller.initialize();
+      session.controller.sdk.setActiveContext(
+        const ScreenContext(screenId: AirlineScreenIds.home),
+      );
+      await session.controller.sdk.feedPcm(Int16List(16000));
+      await pumpEventQueue();
+      expect(events.last, isA<VoiceActionDraft>());
+
+      await sub.cancel();
+      session.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // Caller owns the shared worker isolate.
+      expect(worker.isDisposed, isFalse);
+    });
+  });
+
+  group('bootstrapAirlineVoiceSessionAsync', () {
+    test('returns demo session and skips bundle for demo or missing models',
+        () async {
+      final demoSession = await bootstrapAirlineVoiceSessionAsync(
+        profile: VoiceEngineProfile.demo,
+      );
+      addTearDown(demoSession.disposeAsync);
+      expect(demoSession.activeProfile, equals(VoiceEngineProfile.demo));
+      expect(demoSession.engineBundle, isNull);
+
+      final fallbackSession = await bootstrapAirlineVoiceSessionAsync(
+        profile: VoiceEngineProfile.nativeOnDevice,
+        nativeConfig: const NativeModelConfig(),
+      );
+      addTearDown(fallbackSession.disposeAsync);
+      expect(fallbackSession.isUsingFallback, isTrue);
+      expect(fallbackSession.engineBundle, isNull);
+    });
+
+    test(
+        'creates a shared NativeEngineBundle, forwards runtime options, and '
+        'disposes worker cleanly', () async {
+      final config = NativeModelConfig(
+        sttModelPath: sttFile.path,
+        llmModelPath: llmFile.path,
+        vadModelPath: vadFile.path,
+        forcedLanguage: 'tr',
+        sttInitialPrompt: 'Cabin crew commands: seat 22F.',
+        useGpu: true,
+      );
+
+      final session = await bootstrapAirlineVoiceSessionAsync(
+        profile: VoiceEngineProfile.nativeOnDevice,
+        nativeConfig: config,
+        llamaDriverFactory: _fakeLlmDriverFactory,
+        sttDriverFactory: _fakeSttDriverFactory,
+        vadDriverFactory: _fakeVadDriverFactory,
+      );
+
+      expect(session.activeProfile, equals(VoiceEngineProfile.nativeOnDevice));
+      expect(session.engineBundle, isNotNull);
+      expect(session.sharedWorker, same(session.engineBundle!.worker));
+      expect(session.controller.sdk.config.forcedLanguage, equals('tr'));
+      expect(
+        session.controller.sdk.config.sttInitialPrompt,
+        equals('Cabin crew commands: seat 22F.'),
+      );
+      expect(session.controller.sdk.config.useGpu, isTrue);
+
+      final events = <VoiceEvent>[];
+      final sub = session.controller.sdk.events.listen((VoiceEvent event) {
+        if (event is! VoiceStateChanged) {
+          events.add(event);
+        }
+      });
+
+      await session.controller.initialize();
+      session.controller.sdk.setActiveContext(
+        const ScreenContext(screenId: AirlineScreenIds.home),
+      );
+      await session.controller.sdk.feedPcm(Int16List(16000));
+      await pumpEventQueue();
+      expect(events.last, isA<VoiceActionDraft>());
+
+      await sub.cancel();
+      await session.disposeAsync();
+      expect(session.engineBundle!.isDisposed, isTrue);
+      expect(session.engineBundle!.worker.isDisposed, isTrue);
+    });
+
+    test('omits SileroVadEngine in bundle when vadModelPath is null', () async {
+      final config = NativeModelConfig(
+        sttModelPath: sttFile.path,
+        llmModelPath: llmFile.path,
+      );
+
+      final session = await bootstrapAirlineVoiceSessionAsync(
+        profile: VoiceEngineProfile.nativeOnDevice,
+        nativeConfig: config,
+        llamaDriverFactory: _fakeLlmDriverFactory,
+        sttDriverFactory: _fakeSttDriverFactory,
+        vadDriverFactory: _fakeVadDriverFactory,
+      );
+      addTearDown(session.disposeAsync);
+
+      expect(session.engineBundle, isNotNull);
+      expect(session.vadEngine, isNull);
+    });
   });
 
   group('AirlineCrewDemoApp engine profile toggle', () {
@@ -369,6 +554,28 @@ void main() {
       await tester.tap(navChip);
       await tester.pumpAndSettle();
       expect(find.byType(GlanceAndTapDraftSheet), findsOneWidget);
+
+      // Cancelling the draft clears controller.lastEvent and dismisses sheet.
+      final cancelButton = find.text('Cancel');
+      await tester.ensureVisible(cancelButton);
+      await tester.pumpAndSettle();
+      await tester.tap(cancelButton);
+      await tester.pumpAndSettle();
+      expect(find.byType(GlanceAndTapDraftSheet), findsNothing);
+      expect(find.text('Draft cancelled'), findsOneWidget);
+
+      // Confirming a draft also dismisses cleanly and clears lastEvent.
+      await tester.ensureVisible(navChip);
+      await tester.pumpAndSettle();
+      await tester.tap(navChip);
+      await tester.pumpAndSettle();
+      final confirmButton = find.text('Confirm');
+      await tester.ensureVisible(confirmButton);
+      await tester.pumpAndSettle();
+      await tester.tap(confirmButton);
+      await tester.pumpAndSettle();
+      expect(find.byType(GlanceAndTapDraftSheet), findsNothing);
+      expect(find.text('Committed Actions (1)'), findsOneWidget);
 
       // Switching back to Demo clears the fallback banner.
       final demoProfileChip =
@@ -445,6 +652,49 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump();
+    });
+
+    testWidgets('clears controller.lastEvent on draft cancel and confirm',
+        (WidgetTester tester) async {
+      final session = createAirlineDemoSession();
+      addTearDown(session.dispose);
+
+      await tester.pumpWidget(AirlineCrewDemoApp(session: session));
+      await tester.pumpAndSettle();
+
+      final navChip =
+          find.byKey(const ValueKey<String>('scenario_chip_nav_seat'));
+
+      // Cancel flow.
+      await tester.ensureVisible(navChip);
+      await tester.pumpAndSettle();
+      await tester.tap(navChip);
+      await tester.pumpAndSettle();
+      expect(session.controller.lastEvent, isA<VoiceActionDraft>());
+
+      final cancelButton = find.text('Cancel');
+      await tester.ensureVisible(cancelButton);
+      await tester.pumpAndSettle();
+      await tester.tap(cancelButton);
+      await tester.pumpAndSettle();
+      expect(session.controller.lastEvent, isNull);
+
+      // Confirm flow.
+      await tester.ensureVisible(navChip);
+      await tester.pumpAndSettle();
+      await tester.tap(navChip);
+      await tester.pumpAndSettle();
+      expect(session.controller.lastEvent, isA<VoiceActionDraft>());
+
+      final confirmButton = find.text('Confirm');
+      await tester.ensureVisible(confirmButton);
+      await tester.pumpAndSettle();
+      await tester.tap(confirmButton);
+      await tester.pumpAndSettle();
+      expect(session.controller.lastEvent, isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await session.controller.sdk.handleMemoryPressure();
     });
   });
 }

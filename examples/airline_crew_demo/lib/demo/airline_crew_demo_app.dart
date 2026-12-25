@@ -325,6 +325,7 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
     if (!mounted) {
       return;
     }
+    _session.controller.clearLastEvent();
     setState(() {
       _committedActions.insert(
         0,
@@ -340,6 +341,7 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
   }
 
   void _cancelDraft() {
+    _session.controller.clearLastEvent();
     setState(() {
       _pendingDraft = null;
       _statusNote = 'Draft cancelled';

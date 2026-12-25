@@ -48,6 +48,9 @@ void main() {
   test(
     'native end-to-end audio-to-action pipeline across EN/TR crew commands',
     () async {
+      const sttInitialPrompt =
+          'Cabin crew voice commands: seat 14A, seat 22F, coffee, water, '
+          'stock, stok ekranı, kahve, koltuğuna.';
       final config = NativeModelConfig(
         sttModelPath: whisperModel!.trim(),
         llmModelPath: ggufPath!.trim(),
@@ -57,47 +60,68 @@ void main() {
         vadLibraryPath: whisperLib.trim(),
         cpuThreads: 4,
         maxContextTokens: 1024,
+        sttInitialPrompt: sttInitialPrompt,
+        useGpu: true,
       );
 
-      // 1. Verify bootstrapAirlineVoiceSession activates native profile cleanly
-      //    with zero demo fallback.
-      final bootstrapped = bootstrapAirlineVoiceSession(
+      // Verify create_order schema bounds maxItems for GBNF generation.
+      final actionRegistry = createAirlineActionRegistry();
+      final orderActions = actionRegistry.actionsForScreen(
+        AirlineScreenIds.order,
+      );
+      final createOrderSchema = orderActions.firstWhere(
+        (ActionSchema action) => action.name == AirlineToolNames.createOrder,
+      );
+      final properties = createOrderSchema.parametersSchema['properties']!
+          as Map<String, Object?>;
+      final ordersSchema = properties['orders']! as Map<String, Object?>;
+      final orderItemSchema = ordersSchema['items']! as Map<String, Object?>;
+      final orderItemProps =
+          orderItemSchema['properties']! as Map<String, Object?>;
+      final itemsSchema = orderItemProps['items']! as Map<String, Object?>;
+      expect(ordersSchema['maxItems'], equals(6));
+      expect(itemsSchema['maxItems'], equals(8));
+
+      // 1. Verify bootstrapAirlineVoiceSessionAsync activates native profile
+      //    on a single shared worker isolate with zero demo fallback.
+      final bootstrapped = await bootstrapAirlineVoiceSessionAsync(
         profile: VoiceEngineProfile.nativeOnDevice,
         nativeConfig: config,
       );
       expect(bootstrapped.activeProfile, VoiceEngineProfile.nativeOnDevice);
       expect(bootstrapped.isUsingFallback, isFalse);
       expect(bootstrapped.fallbackMessage, isNull);
+      expect(bootstrapped.engineBundle, isNotNull);
       expect(bootstrapped.llmEngine, isA<LlamaCppLlmEngine>());
       expect(bootstrapped.sttEngine, isA<SttNativeEngine>());
       expect(bootstrapped.vadEngine, isA<SileroVadEngine>());
-      bootstrapped.dispose();
+      await bootstrapped.disposeAsync();
 
-      // 2. Run the full 6-command spoken suite with telemetry capture around
-      //    the real native engines and exact airline_crew_demo domain rules.
-      final rawVad = SileroVadEngine(
-        libraryPath: config.vadLibraryPath,
-        config: SileroVadConfig(
+      // 2. Run the full 6-command spoken suite using NativeEngineBundle (single
+      //    shared worker isolate) with telemetry capture around the real native
+      //    engines and exact airline_crew_demo domain rules.
+      final bundle = await NativeEngineBundle.create(
+        llamaLibraryPath: config.llamaLibraryPath,
+        whisperLibraryPath: config.sttLibraryPath,
+        includeVad: true,
+        vadConfig: SileroVadConfig(
           cpuThreads: 2,
           inferenceTimeout: const Duration(seconds: 15),
         ),
-      );
-      final rawStt = SttNativeEngine(
-        libraryPath: config.sttLibraryPath,
-      );
-      final rawLlm = LlamaCppLlmEngine(
-        libraryPath: config.llamaLibraryPath,
-        inferenceTimeoutOverride: const Duration(seconds: 30),
+        llmInferenceTimeoutOverride: const Duration(seconds: 30),
+        sttInferenceTimeoutOverride: const Duration(seconds: 30),
       );
 
-      final vad = _RecordingVadEngine(rawVad);
-      final stt = _RecordingSttEngine(rawStt);
-      final llm = _RecordingLlmEngine(rawLlm);
+      final vad = _RecordingVadEngine(bundle.vadEngine!);
+      final stt = _RecordingSttEngine(bundle.sttEngine);
+      final llm = _RecordingLlmEngine(bundle.llmEngine);
 
       final runtimeConfig = VoiceRuntimeConfig(
         cpuThreads: 4,
         maxContextTokens: 1024,
         inferenceTimeout: const Duration(seconds: 30),
+        sttInitialPrompt: sttInitialPrompt,
+        useGpu: true,
       );
 
       final audioAdapter = _ScriptedPcmAudioAdapter();
@@ -105,7 +129,7 @@ void main() {
         modelProvider: FileSystemModelProvider(
           paths: config.toModelBundlePaths(),
         ),
-        actionRegistry: createAirlineActionRegistry(),
+        actionRegistry: actionRegistry,
         entityResolver: createCateringEntityResolver(),
         piiRedactor: ManifestPiiRedactor(
           passengerNames: const <String>['Ahmet Yılmaz', 'John Smith'],
@@ -120,7 +144,10 @@ void main() {
         actionValidator: AirlineActionValidator().call,
         validateModelFiles: true,
       );
-      addTearDown(sdk.dispose);
+      addTearDown(() async {
+        await sdk.dispose();
+        await bundle.dispose();
+      });
 
       await sdk.initialize();
 

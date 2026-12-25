@@ -6,9 +6,10 @@ For a complete runnable reference app (including airline schemas, Turkish suffix
 
 ## 1. Add Dependencies
 
-Add the SDK packages to your host app's `pubspec.yaml`:
+Add the SDK packages to your host app's `pubspec.yaml` using either a local `path:` dependency or a `git:` dependency:
 
 ```yaml
+# Option A: local checkout (path)
 dependencies:
   flutter:
     sdk: flutter
@@ -24,6 +25,36 @@ dependencies:
 dependency_overrides:
   voice_assistant_core:
     path: ../voice_assistant_sdk/packages/voice_assistant_core
+```
+
+```yaml
+# Option B: git repository reference
+dependencies:
+  flutter:
+    sdk: flutter
+  voice_assistant_core:
+    git:
+      url: https://github.com/islamoktay/voice_assistant_sdk.git
+      path: packages/voice_assistant_core
+      ref: main
+  voice_assistant_flutter:
+    git:
+      url: https://github.com/islamoktay/voice_assistant_sdk.git
+      path: packages/voice_assistant_flutter
+      ref: main
+  voice_assistant_native:
+    git:
+      url: https://github.com/islamoktay/voice_assistant_sdk.git
+      path: packages/voice_assistant_native
+      ref: main
+
+# Override the workspace-resolved core constraint when consuming outside this repo.
+dependency_overrides:
+  voice_assistant_core:
+    git:
+      url: https://github.com/islamoktay/voice_assistant_sdk.git
+      path: packages/voice_assistant_core
+      ref: main
 ```
 
 Run `flutter pub get` (not `dart pub get`).
@@ -163,8 +194,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
-// Optional when running on-device inference:
-// import 'package:voice_assistant_native/voice_assistant_native.dart';
+import 'package:voice_assistant_native/voice_assistant_native.dart';
 
 class VoiceDemoPage extends StatefulWidget {
   const VoiceDemoPage({super.key});
@@ -174,21 +204,33 @@ class VoiceDemoPage extends StatefulWidget {
 }
 
 class _VoiceDemoPageState extends State<VoiceDemoPage> {
-  late final VoiceAssistantController _controller;
+  VoiceAssistantController? _controller;
+  NativeEngineBundle? _engineBundle;
 
   @override
   void initState() {
     super.initState();
+    unawaited(_initVoiceAssistant());
+  }
+
+  Future<void> _initVoiceAssistant() async {
+    // Share a single background NativeWorkerIsolate across VAD, STT, and LLM.
+    final bundle = await NativeEngineBundle.create(
+      includeVad: true,
+    );
+    if (!mounted) {
+      await bundle.dispose();
+      return;
+    }
 
     final sdk = VoiceAssistantSdk(
       modelProvider: buildModelProvider('/path/to/models'),
       actionRegistry: buildActionRegistry(),
       entityResolver: buildEntityResolver(),
       piiRedactor: const AppPiiRedactor(),
-      // Optional: wire native engines when model files are provisioned.
-      // vadEngine: SileroVadEngine(),
-      // sttEngine: SttNativeEngine(),
-      // llmEngine: LlamaCppLlmEngine(),
+      vadEngine: bundle.vadEngine,
+      sttEngine: bundle.sttEngine,
+      llmEngine: bundle.llmEngine,
       // Optional: attach PlatformAudioInputAdapter for 16 kHz PCM capture,
       // <300 ms bounce filter, max-duration haptic auto-stop, and headset priority.
       // audioInputAdapter: myAudioInputAdapter,
@@ -200,46 +242,67 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
         inferenceTimeout: const Duration(seconds: 8),
         maxContextTokens: 1024,
         disableThinkingMode: true,
+        // Optional STT/runtime tuning knobs:
+        forcedLanguage: 'tr', // or null for auto-detect
+        sttInitialPrompt: 'App commands: inventory, coffee, water.',
+        useGpu: true, // set false for CPU-only fallback
       ),
     );
 
     sdk.setActiveContext(const ScreenContext(screenId: 'inventory'));
 
-    _controller = VoiceAssistantController(
+    final controller = VoiceAssistantController(
       sdk: sdk,
-      ownsSdk: true,
+      ownsSdk: false,
       // Automatically forwards OS low-memory signals to sdk.handleMemoryPressure().
       observeMemoryPressure: true,
     );
 
-    unawaited(_controller.initialize());
+    _engineBundle = bundle;
+    setState(() {
+      _controller = controller;
+    });
+    await controller.initialize();
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    final controller = _controller;
+    final bundle = _engineBundle;
+    controller?.dispose();
+    if (controller != null && bundle != null) {
+      unawaited(controller.sdk.dispose().whenComplete(bundle.dispose));
+    } else if (bundle != null) {
+      unawaited(bundle.dispose());
+    }
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
     return Scaffold(
       appBar: AppBar(title: const Text('Voice Assistant')),
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: ListenableBuilder(
-          listenable: _controller,
+          listenable: controller,
           builder: (context, _) {
-            final event = _controller.lastEvent;
+            final event = controller.lastEvent;
             return switch (event) {
               VoiceActionDraft() => GlanceAndTapDraftSheet(
                   draft: event,
                   onConfirm: (Map<String, Object?> editedArgs) {
                     // Commit mutation in your host app state here.
+                    controller.clearLastEvent();
                   },
-                  onCancel: () {
-                    // Dismiss draft without committing.
-                  },
+                  onCancel: controller.clearLastEvent,
                 ),
               VoiceLowConfidence() => LowConfidenceQuickPickChips.fromEvent(
                   event: event,
@@ -249,7 +312,7 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
                 ),
               VoiceRejected() => VoiceRejectedRetryBar.fromEvent(
                   event: event,
-                  onRetry: () => unawaited(_controller.startPtt()),
+                  onRetry: () => unawaited(controller.startPtt()),
                   onQuickEdit: () {
                     // Open manual edit fallback UI.
                   },
@@ -259,7 +322,7 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
           },
         ),
       ),
-      floatingActionButton: PushToTalkButton(controller: _controller),
+      floatingActionButton: PushToTalkButton(controller: controller),
     );
   }
 }

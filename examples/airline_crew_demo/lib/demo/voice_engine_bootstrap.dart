@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -52,6 +53,9 @@ class NativeModelConfig {
     this.cpuThreads = 4,
     this.maxContextTokens = 1024,
     this.enableVadNoiseSuppression = false,
+    this.forcedLanguage,
+    this.sttInitialPrompt,
+    this.useGpu = false,
   });
 
   /// Reads model and native library paths from compile-time `--dart-define`
@@ -62,6 +66,8 @@ class NativeModelConfig {
     const llamaLib = String.fromEnvironment('VOICE_LLAMA_LIB_PATH');
     const sttLib = String.fromEnvironment('VOICE_STT_LIB_PATH');
     const vadLib = String.fromEnvironment('VOICE_VAD_LIB_PATH');
+    const forcedLang = String.fromEnvironment('VOICE_FORCED_LANGUAGE');
+    const sttPrompt = String.fromEnvironment('VOICE_STT_INITIAL_PROMPT');
 
     return NativeModelConfig(
       sttModelPath: const String.fromEnvironment('VOICE_STT_MODEL_PATH'),
@@ -79,6 +85,12 @@ class NativeModelConfig {
       ),
       enableVadNoiseSuppression: const bool.fromEnvironment(
         'VOICE_VAD_NOISE_SUPPRESSION',
+        defaultValue: false,
+      ),
+      forcedLanguage: _nullIfBlank(forcedLang),
+      sttInitialPrompt: _nullIfBlank(sttPrompt),
+      useGpu: const bool.fromEnvironment(
+        'VOICE_USE_GPU',
         defaultValue: false,
       ),
     );
@@ -113,6 +125,15 @@ class NativeModelConfig {
 
   /// Enables front-end cabin noise suppression on [SileroVadEngine].
   final bool enableVadNoiseSuppression;
+
+  /// Optional ISO 639-1 language code forwarded to STT via [VoiceRuntimeConfig].
+  final String? forcedLanguage;
+
+  /// Optional domain vocabulary hint forwarded to STT via [VoiceRuntimeConfig].
+  final String? sttInitialPrompt;
+
+  /// Enables GPU offloading in native runtimes when supported.
+  final bool useGpu;
 
   /// Returns `true` when all required and configured optional model files exist
   /// and are non-empty on disk.
@@ -161,6 +182,9 @@ class NativeModelConfig {
   VoiceRuntimeConfig toRuntimeConfig() => VoiceRuntimeConfig(
         cpuThreads: cpuThreads,
         maxContextTokens: maxContextTokens,
+        forcedLanguage: _nullIfBlank(forcedLanguage),
+        sttInitialPrompt: _nullIfBlank(sttInitialPrompt),
+        useGpu: useGpu,
       );
 
   static String? _nullIfBlank(String? value) {
@@ -219,6 +243,8 @@ class AirlineVoiceSession {
     this.llmEngine,
     this.sttEngine,
     this.vadEngine,
+    this.engineBundle,
+    this.sharedWorker,
     this.nativeModelConfig,
     this.fallbackMessage,
     this.setSelectedScenario,
@@ -279,6 +305,15 @@ class AirlineVoiceSession {
   /// Active [VadEngine] (`SileroVadEngine` in native mode when configured).
   final VadEngine? vadEngine;
 
+  /// Owned shared-isolate [NativeEngineBundle] created by
+  /// [bootstrapAirlineVoiceSessionAsync], if any.
+  final NativeEngineBundle? engineBundle;
+
+  /// Shared [NativeWorkerIsolate] wired to the native engines, if any.
+  ///
+  /// Owned and disposed by this session only when [engineBundle] is non-null.
+  final NativeWorkerIsolate? sharedWorker;
+
   /// Model path configuration associated with this session, if any.
   final NativeModelConfig? nativeModelConfig;
 
@@ -298,7 +333,28 @@ class AirlineVoiceSession {
       requestedProfile != activeProfile && fallbackMessage != null;
 
   /// Disposes the underlying controller and SDK (including native engines).
-  void dispose() => controller.dispose();
+  ///
+  /// When this session owns an [engineBundle] (from
+  /// [bootstrapAirlineVoiceSessionAsync]), schedules sequential SDK teardown
+  /// followed by [NativeEngineBundle.dispose]. Prefer [disposeAsync] when you
+  /// can await full worker isolate shutdown.
+  void dispose() {
+    unawaited(disposeAsync());
+  }
+
+  /// Disposes the underlying controller, SDK, and any owned [engineBundle]
+  /// asynchronously so callers can await full worker isolate shutdown.
+  Future<void> disposeAsync() async {
+    final bundle = engineBundle;
+    controller.dispose();
+    if (bundle != null) {
+      try {
+        await controller.sdk.dispose();
+      } finally {
+        await bundle.dispose();
+      }
+    }
+  }
 }
 
 /// Callback signature for constructing an [AirlineVoiceSession] for a given
@@ -328,6 +384,7 @@ AirlineVoiceSession bootstrapAirlineVoiceSession({
   ],
   double skuHighConfidenceThreshold = 0.8,
   bool observeMemoryPressure = false,
+  NativeWorkerIsolate? sharedWorker,
   NativeDriverFactory llamaDriverFactory = createLlamaCppNativeDriver,
   NativeSttDriverFactory sttDriverFactory = createWhisperCppSttDriver,
   NativeVadDriverFactory vadDriverFactory = createWhisperCppVadDriver,
@@ -372,11 +429,13 @@ AirlineVoiceSession bootstrapAirlineVoiceSession({
   final llmEngine = LlamaCppLlmEngine(
     libraryPath: config.llamaLibraryPath,
     driverFactory: llamaDriverFactory,
+    worker: sharedWorker,
     validateModelFiles: true,
   );
   final sttEngine = SttNativeEngine(
     libraryPath: config.sttLibraryPath,
     driverFactory: sttDriverFactory,
+    worker: sharedWorker,
     validateModelFiles: true,
   );
   final vadEngine = modelPaths.vadModelPath == null
@@ -387,6 +446,7 @@ AirlineVoiceSession bootstrapAirlineVoiceSession({
             enableNoiseSuppression: config.enableVadNoiseSuppression,
           ),
           driverFactory: vadDriverFactory,
+          worker: sharedWorker,
           validateModelFiles: true,
         );
 
@@ -424,6 +484,122 @@ AirlineVoiceSession bootstrapAirlineVoiceSession({
     llmEngine: llmEngine,
     sttEngine: sttEngine,
     vadEngine: vadEngine,
+    sharedWorker: sharedWorker,
     nativeModelConfig: config,
   );
+}
+
+/// Asynchronously bootstraps either deterministic demo engines or real
+/// on-device native FFI engines backed by a single shared [NativeEngineBundle]
+/// (one [NativeWorkerIsolate] shared across LLM, STT, and optional VAD).
+///
+/// When [profile] is [VoiceEngineProfile.nativeOnDevice] and required model
+/// artifacts are missing or empty, gracefully falls back to
+/// [VoiceEngineProfile.demo] without spawning a worker isolate.
+Future<AirlineVoiceSession> bootstrapAirlineVoiceSessionAsync({
+  required VoiceEngineProfile profile,
+  NativeModelConfig? nativeConfig,
+  AudioInputAdapter? audioInputAdapter,
+  List<DemoSampleUtterance>? scenarios,
+  Iterable<String> manifestPassengers = const <String>[
+    'Ahmet Yılmaz',
+    'Ayşe Demir',
+    'John Smith',
+  ],
+  double skuHighConfidenceThreshold = 0.8,
+  bool observeMemoryPressure = false,
+  SileroVadConfig? vadConfig,
+  Duration? llmInferenceTimeoutOverride,
+  Duration? sttInferenceTimeoutOverride,
+  NativeDriverFactory llamaDriverFactory = createLlamaCppNativeDriver,
+  NativeSttDriverFactory sttDriverFactory = createWhisperCppSttDriver,
+  NativeVadDriverFactory vadDriverFactory = createWhisperCppVadDriver,
+}) async {
+  final availableScenarios = scenarios ?? defaultDemoScenarios;
+  final config = nativeConfig ?? NativeModelConfig.fromEnvironment();
+
+  if (profile == VoiceEngineProfile.demo ||
+      config.missingProvisionedPaths().isNotEmpty) {
+    return bootstrapAirlineVoiceSession(
+      profile: profile,
+      nativeConfig: config,
+      audioInputAdapter: audioInputAdapter,
+      scenarios: availableScenarios,
+      manifestPassengers: manifestPassengers,
+      skuHighConfidenceThreshold: skuHighConfidenceThreshold,
+      observeMemoryPressure: observeMemoryPressure,
+      llamaDriverFactory: llamaDriverFactory,
+      sttDriverFactory: sttDriverFactory,
+      vadDriverFactory: vadDriverFactory,
+    );
+  }
+
+  final modelPaths = config.toModelBundlePaths();
+  final bundle = await NativeEngineBundle.create(
+    llamaLibraryPath: config.llamaLibraryPath,
+    whisperLibraryPath: config.sttLibraryPath ?? config.vadLibraryPath,
+    includeVad: modelPaths.vadModelPath != null,
+    vadConfig: vadConfig ??
+        SileroVadConfig(
+          enableNoiseSuppression: config.enableVadNoiseSuppression,
+        ),
+    validateModelFiles: true,
+    llmInferenceTimeoutOverride: llmInferenceTimeoutOverride,
+    sttInferenceTimeoutOverride: sttInferenceTimeoutOverride,
+    llamaDriverFactory: llamaDriverFactory,
+    sttDriverFactory: sttDriverFactory,
+    vadDriverFactory: vadDriverFactory,
+  );
+
+  try {
+    final modelProvider = FileSystemModelProvider(paths: modelPaths);
+    final telemetryStore = InMemoryTelemetryStore();
+    final validator = AirlineActionValidator();
+    final redactor = ManifestPiiRedactor(
+      passengerNames: manifestPassengers,
+      knownPnrs: const <String>['AB12CD'],
+    );
+
+    final sdk = VoiceAssistantSdk(
+      modelProvider: modelProvider,
+      actionRegistry: createAirlineActionRegistry(),
+      entityResolver: createCateringEntityResolver(
+        highConfidenceThreshold: skuHighConfidenceThreshold,
+      ),
+      piiRedactor: redactor,
+      telemetryStore: telemetryStore,
+      audioInputAdapter: audioInputAdapter ?? DemoAudioInputAdapter(),
+      config: config.toRuntimeConfig(),
+      vadEngine: bundle.vadEngine,
+      sttEngine: bundle.sttEngine,
+      llmEngine: bundle.llmEngine,
+      actionValidator: validator.call,
+      validateModelFiles: true,
+    );
+
+    final controller = VoiceAssistantController(
+      sdk: sdk,
+      ownsSdk: false,
+      observeMemoryPressure: observeMemoryPressure,
+    );
+
+    return AirlineVoiceSession(
+      controller: controller,
+      telemetryStore: telemetryStore,
+      validator: validator,
+      requestedProfile: VoiceEngineProfile.nativeOnDevice,
+      activeProfile: VoiceEngineProfile.nativeOnDevice,
+      scenarios: availableScenarios,
+      modelProvider: modelProvider,
+      llmEngine: bundle.llmEngine,
+      sttEngine: bundle.sttEngine,
+      vadEngine: bundle.vadEngine,
+      engineBundle: bundle,
+      sharedWorker: bundle.worker,
+      nativeModelConfig: config,
+    );
+  } catch (_) {
+    await bundle.dispose();
+    rethrow;
+  }
 }

@@ -163,6 +163,7 @@ ActionRegistry createAirlineActionRegistry() {
             'orders': <String, Object?>{
               'type': 'array',
               'minItems': 1,
+              'maxItems': 6,
               'items': <String, Object?>{
                 'type': 'object',
                 'properties': <String, Object?>{
@@ -173,6 +174,7 @@ ActionRegistry createAirlineActionRegistry() {
                   'items': <String, Object?>{
                     'type': 'array',
                     'minItems': 1,
+                    'maxItems': 8,
                     'items': <String, Object?>{
                       'type': 'object',
                       'properties': <String, Object?>{
