@@ -1,0 +1,19 @@
+name: voice_assistant_flutter
+description: Optional Flutter UI widgets, ChangeNotifier controller, and platform adapters for voice_assistant_core.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.6.0
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  voice_assistant_core: ^0.1.0
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter

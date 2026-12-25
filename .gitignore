@@ -1,0 +1,24 @@
+# Dart & Flutter
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+coverage/
+pubspec.lock
+
+# IDEs & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Model weights & native build artifacts
+*.gguf
+*.onnx
+*.bin
+*.so
+*.dylib
+*.dll
+*.a
+*.xcframework/

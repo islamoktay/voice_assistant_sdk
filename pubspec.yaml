@@ -1,0 +1,10 @@
+name: voice_assistant_sdk_workspace
+description: Offline-first Flutter voice assistant SDK monorepo.
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+workspace:
+  - packages/voice_assistant_core
+  - packages/voice_assistant_flutter
