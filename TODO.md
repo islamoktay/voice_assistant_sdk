@@ -49,10 +49,11 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 ## Completed Log
 
 - `2026-12-25 • 448ec70 • T00: Initialized Dart 3.6 Pub Workspace (voice_assistant_core + voice_assistant_flutter), contracts, tests, and private GitHub repo.`
+- `2026-12-25 • T01 • Added VadEngine, SttEngine, LlmEngine interfaces and Qwen3 PromptTemplateFormatter.`
 
 ## Task Queue
 
-- [ ] **T01 `[SOFTWARE]` — Native Engine Interfaces & Qwen3 Prompt Formatter**
+- [x] **T01 `[SOFTWARE]` — Native Engine Interfaces & Qwen3 Prompt Formatter**
   - **Depends on:** `T00`
   - **Files:**
     - Create `packages/voice_assistant_core/lib/src/engines/vad_engine.dart`
@@ -84,7 +85,8 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - Emit compact, whitespace-free JSON rules (cuts ~10–15% CPU decode tokens) with dashed-lowercase rule names.
     - Exclude unescaped control characters (`safe-str ::= [^"\\\x00-\x1F]+`) while preserving UTF-8 Turkish diacritics (`ğ, ş, ı, İ, ö, ü, ç`).
     - Always inject `reject_action` fallback into the root rule if not already present so out-of-domain queries resolve safely.
-    - Include unit tests covering single-action screens, optional fields, `enum`, `pattern`, `minimum: 1`, nested multi-seat `create_order` arrays, and `reject_action` injection.
+    - Fail fast on unsupported JSON Schema keywords (`oneOf`, `anyOf`, `$ref`, and unbounded recursive schemas) with descriptive errors.
+    - Include unit tests covering single-action screens, optional fields, `enum`, `pattern`, `minimum: 1`, nested multi-seat `create_order` arrays, `reject_action` injection, unsupported keyword rejection, a Dart GBNF syntax self-check (all referenced rules defined, balanced quotes/brackets, no unescaped control characters), and a latency budget test verifying compilation completes well under budget (e.g., `< 50 ms`).
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
@@ -101,7 +103,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - Implement `Tier1RouteMatch` (`tool`, `args`, `score`, `matchedPattern`).
     - Implement `Tier1IntentRouter.match(String transcript, List<ActionSchema> actions)` evaluating `ActionSchema.fastPathPatterns` via case-insensitive normalized regex (capturing named groups into `args`) and a normalized Levenshtein fuzzy matcher for literal phrases (`>= 0.85` default threshold) with zero LLM invocation.
     - Normalize whitespace, punctuation, and lowercase safely for Turkish/English input (`İ`/`I` and diacritics handled cleanly).
-    - Add unit tests covering exact regex capture (`"Go to seat 22F"`), Turkish navigation (`"Stok ekranını aç"`), minor typos via Levenshtein, and non-matches returning `null` (falling through to Tier-2 LLM).
+    - Add unit tests covering exact regex capture (`"Go to seat 22F"`), Turkish navigation (`"Stok ekranını aç"`), minor typos via Levenshtein, Turkish Unicode edge cases (`İ`/`I`/`ı`/`i` case-folding, NFC vs. NFD combining diacritics, and apostrophe variants `'`, `’`), and non-matches returning `null` (falling through to Tier-2 LLM).
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
@@ -118,7 +120,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
   - **Spec:**
     - Implement `TurkishSuffixStemmer implements TextNormalizer` stripping apostrophe-delimited and common Turkish inflectional suffixes (`'ya`, `'ye`, `'a`, `'e`, `'da`, `'de`, `'ta`, `'te`, `'dan`, `'den`, `'tan`, `'ten`, `'ı`, `'i`, `'u`, `'ü`, `-ler`, `-lar`, `-ya`, `-ye`, `-dan`, `-den`, `-da`, `-de`) without over-stemming short tokens (minimum stem length guard, e.g., preserve alphanumeric seat codes like `14A` from `"14A'ya"` -> `"14A"` and `"kahveler"` -> `"kahve"`).
     - Implement `CatalogEntry` (`id`, `displayLabel`, `aliases`, `field`) and `FuzzyCatalogEntityResolver implements EntityResolver` supporting pluggable `List<TextNormalizer>`, mutable `updateCatalog(List<CatalogEntry> entries)` (for Fast Loop refresh), Levenshtein + token-prefix scoring, and returning ordered top-`k` (`default: 3`) `EntityCandidate` items with `highConfidenceThreshold` (default `0.8`).
-    - Add thorough unit tests for Turkish/English synonyms, suffix stripping, seat codes, high-confidence match, low-confidence top-3 candidates, and live catalog updates.
+    - Add thorough unit tests for Turkish/English synonyms, suffix stripping, seat codes, Turkish Unicode edge cases (`İ`/`I`/`ı`/`i` case-folding, NFC vs. NFD combining diacritics, and apostrophe variants `'`, `’`), high-confidence match, low-confidence top-3 candidates, live catalog updates, and a Dart-side latency budget test for `FuzzyCatalogEntityResolver` against a ~500-SKU catalog (`< 50 ms`).
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
@@ -128,14 +130,26 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - [ ] **T05 `[SOFTWARE]` — End-to-End Pipeline Orchestration & Idle Unload Watchdog**
   - **Depends on:** `T01`, `T02`, `T03`, `T04`
   - **Files:**
+    - Update `packages/voice_assistant_core/lib/src/contracts/action_registry.dart`
+    - Update `packages/voice_assistant_core/lib/src/events/voice_event.dart`
+    - Update `packages/voice_assistant_core/lib/src/contracts/audio_input_adapter.dart`
+    - Update `packages/voice_assistant_core/lib/src/config/voice_runtime_config.dart`
     - Update `packages/voice_assistant_core/lib/src/voice_assistant_sdk.dart`
     - Update `packages/voice_assistant_core/test/voice_assistant_core_test.dart`
   - **Spec:**
-    - Inject optional `VadEngine?`, `SttEngine?`, `LlmEngine?`, `SchemaGbnfCompiler`, `PromptTemplateFormatter`, `Tier1IntentRouter`, and `Future<bool> Function(String tool, Map<String, Object?> args)?` host validator into `VoiceAssistantSdk` while keeping existing constructor calls backwards-compatible.
-    - Wire `feedPcm`: enforce `minUtteranceDuration` -> optional `vadEngine.trimSilence` -> `sttEngine.transcribe` -> empty check (`VoiceRejected`) -> `tier1IntentRouter.match` (fast path emits `VoiceActionDraft`) -> otherwise lazy-load `llmEngine` if unloaded, build prompt + screen GBNF, call `llmEngine.generate`, strict `jsonDecode`, route `reject_action` to `VoiceRejected`, resolve configured entity fields via `entityResolver` (emitting `VoiceLowConfidence` when `!result.isHighConfidence`), else emit `VoiceActionDraft` with total measured latency.
+    - Extend core contracts cleanly while preserving backwards compatibility:
+      - `ActionSchema`: add optional `entityFields` metadata (default `const <String>[]`, supporting dotted/array paths like `items[].item_name`).
+      - `VoiceActionDraft`: add optional `List<String> warnings = const <String>[]`.
+      - `AudioInputAdapter`: add `abortCapture()` plus an interruption/auto-stop callback or event hook so `VoiceAssistantSdk` handles `VoiceRejectionReason.audioInterrupted` and max-duration auto-stop cleanly.
+      - `VoiceRuntimeConfig`: add `inferenceTimeout` (default `const Duration(seconds: 8)`) and assertions enforcing `minUtteranceDuration < maxUtteranceDuration`, `idleUnloadAfter > Duration.zero`, and `inferenceTimeout > Duration.zero`.
+    - Inject optional `VadEngine?`, `SttEngine?`, `LlmEngine?`, `SchemaGbnfCompiler`, `PromptTemplateFormatter`, `Tier1IntentRouter`, and a host validator callback (returning allow, allow with `warnings` attached to `VoiceActionDraft`, or reject with `VoiceRejected`) into `VoiceAssistantSdk` while keeping existing constructor calls backwards-compatible.
+    - Add pre-load model file existence / non-zero size validation in `initialize()` (injectable/skippable for fake-engine tests).
+    - Wire `feedPcm`: enforce `minUtteranceDuration` -> optional `vadEngine.trimSilence` -> `sttEngine.transcribe` -> empty check (`VoiceRejected`) -> fall back to global actions when `_activeContext == null` -> `tier1IntentRouter.match` (fast path emits `VoiceActionDraft`) -> otherwise lazy-load `llmEngine` if unloaded, build prompt + screen GBNF, call `llmEngine.generate`, strict `jsonDecode` + schema/tool check, route `reject_action` to `VoiceRejected`, resolve configured `entityFields` (including nested arrays) via `entityResolver` (emitting `VoiceLowConfidence` when `!result.isHighConfidence`), run host validator, else emit `VoiceActionDraft` (with any `warnings` and total measured latency).
+    - Concurrency & cancellation guards: guard `startPtt()` while `state == processing`, track an utterance/request ID so `setActiveContext()` mid-inference drops stale results, handle `dispose()` safely mid-inference, and enforce `config.inferenceTimeout` so the SDK cannot stick in `processing`.
     - Wire `startPtt()` to call `llmEngine?.preWarm()` (if loaded) and reset the idle unload timer; implement configurable `Timer` invoking `llmEngine?.unload()` after `config.idleUnloadAfter`.
+    - Add `handleMemoryPressure()` on `VoiceAssistantSdk` to immediately invoke `llmEngine?.unload()` when idle (4 GB iPad Jetsam protection).
     - Add `recordConfirmedDelta(...)` helper passing transcript through `piiRedactor.redact(...)` before writing to `telemetryStore.recordDelta(...)`.
-    - Add integration tests with fake engines covering: Tier-1 bypass (0 LLM calls), Tier-2 LLM draft with thinking disabled & GBNF passed, `reject_action` emission, low-confidence entity resolution emission, idle LLM unload timer firing, and PII redaction before telemetry write.
+    - Add integration and edge-case tests with fake engines covering: Tier-1 bypass (0 LLM calls), Tier-2 LLM draft with thinking disabled & GBNF passed, `reject_action` emission, low-confidence entity resolution (including nested array `entityFields`), host validator allow/warn/reject semantics, `_activeContext == null` global fallback, idle LLM unload timer firing, `handleMemoryPressure()`, all-silence PCM (VAD returns empty `Int16List`), `stopPtt()` before `startPtt()`, `startPtt()` while `processing`, screen change mid-inference dropping stale results, `dispose()` mid-inference, inference timeout, malformed/truncated LLM JSON, unknown tool name, missing required fields, wrong JSON value types, `<think>` tag leakage, and adversarial Turkish PII redaction (`"Ahmet Yılmaz'a"`, PNR) before telemetry write.
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
@@ -189,12 +203,15 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - Create unit tests verifying FFI isolate protocol & graceful error handling when library/model is absent
   - **Spec:**
     - Wrap stock `llama.cpp` C API via `dart:ffi` on a dedicated background Dart Isolate so Flutter UI stays at 60 fps.
-    - Support GBNF grammar sampler, `maxContextTokens` KV cache cap, `cpuThreads` performance-core hint, `unload()`, and async `madvise(MADV_WILLNEED)` `preWarm()`.
+    - Support GBNF grammar sampler, `maxContextTokens` KV cache cap, `cpuThreads` performance-core hint, `unload()`, async `madvise(MADV_WILLNEED)` `preWarm()`, and cooperative inference timeout/abort handling inside `native_worker_isolate.dart`.
+    - Add an opt-in desktop (macOS/Linux) native smoke test that loads `llama.cpp`, parses compiled GBNF grammars from `SchemaGbnfCompiler`, and verifies Turkish UTF-8 round-trips across the C FFI boundary.
     - Zero custom `AAsset_openFileDescriptor` C++ loader forks — consume filesystem paths from `ModelBundlePaths`.
   - **Verify:**
     - `flutter pub get`
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/`
+    - `(cd packages/voice_assistant_core && dart test)`
+    - `(cd packages/voice_assistant_flutter && flutter test)`
     - `(cd packages/voice_assistant_native && dart test)`
   - **Commit:** `feat(native): add voice_assistant_native FFI plugin and llama.cpp driver`
 
@@ -208,10 +225,13 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
   - **Spec:**
     - Implement `SttEngine` using the STT runtime locked in `## Decisions & Benchmark Log` (`whisper.cpp` or `sherpa_onnx`). Enforce `task="transcribe"` (never translate) and thread pinning from `VoiceRuntimeConfig.cpuThreads`.
     - Implement `VadEngine` wrapping Silero VAD with optional front-end noise suppression toggle (for A/B cabin noise testing).
-    - Run inference inside the existing background Isolate worker from `T08`.
+    - Run inference inside the existing background Isolate worker from `T08`, propagating cooperative inference timeout/abort handling.
+    - Include an opt-in local native smoke test when model files are present.
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/`
+    - `(cd packages/voice_assistant_core && dart test)`
+    - `(cd packages/voice_assistant_flutter && flutter test)`
     - `(cd packages/voice_assistant_native && dart test)`
   - **Commit:** `feat(native): add stock STT and Silero VAD FFI drivers`
 
@@ -236,11 +256,14 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
   - **Depends on:** `T00`
   - **Files:**
     - Create `packages/voice_assistant_flutter/lib/src/audio/platform_audio_input_adapter.dart`
+    - Update `packages/voice_assistant_flutter/lib/src/voice_assistant_controller.dart`
     - Export from `packages/voice_assistant_flutter/lib/voice_assistant_flutter.dart`
     - Add unit tests in `packages/voice_assistant_flutter/test/platform_audio_input_adapter_test.dart`
   - **Spec:**
-    - Implement `PlatformAudioInputAdapter implements AudioInputAdapter` with injectable platform backend interface for testability.
+    - Implement `PlatformAudioInputAdapter implements AudioInputAdapter` (including `abortCapture()` and interruption/auto-stop callback/event hooks) with an injectable platform backend interface for testability.
     - Enforce 16 kHz mono 16-bit PCM capture, configurable `maxUtteranceDuration` (12–15 s) with haptic auto-stop callback, `< 300 ms` accidental-tap discard, deterministic Bluetooth/wired headset routing priority with graceful disconnect fallback, OS audio-focus interruption abort callback, and AGC peak-clipping protection configuration.
+    - Wire `WidgetsBindingObserver.didHaveMemoryPressure` in `VoiceAssistantController` to call `sdk.handleMemoryPressure()`.
+    - Add unit tests covering rapid double-tap PTT bounce, `stopPtt()` before `startPtt()` resolves, clipped/saturated PCM (`±32767`), OS audio-focus interruption mid-recording, haptic auto-stop, and memory pressure forwarding.
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
@@ -292,12 +315,29 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd examples/airline_crew_demo && flutter pub get && dart analyze --fatal-infos && flutter test)`
   - **Commit:** `feat(example): add airline_crew_demo reference SDK integration`
 
+- [ ] **T14b `[SOFTWARE]` — Wire Native Engines into Airline Crew Demo**
+  - **Depends on:** `T08`, `T09`, `T14`
+  - **Files:**
+    - Update `examples/airline_crew_demo/pubspec.yaml`
+    - Update `examples/airline_crew_demo/lib/` engine bootstrap/configuration
+    - Update `examples/airline_crew_demo/test/`
+  - **Spec:**
+    - Add `voice_assistant_native` path dependency to `examples/airline_crew_demo` and wire `LlamaCppLlmEngine`, `SttNativeEngine`, and `SileroVadEngine` behind a runtime toggle/profile (fake engines vs. native on-device engines) using `FileSystemModelProvider`.
+    - Add unit/widget tests verifying profile selection and graceful fallback message when local model paths are not provisioned.
+  - **Verify:**
+    - `(cd examples/airline_crew_demo && flutter pub get && dart analyze --fatal-infos && flutter test)`
+  - **Commit:** `feat(example): wire native FFI engines into airline_crew_demo`
+
 - [ ] **T15 `[SOFTWARE]` — Encrypted Telemetry Store & Fast-Loop Catalog Refresh**
   - **Depends on:** `T04`, `T05`
   - **Files:**
+    - Update `packages/voice_assistant_core/lib/src/contracts/telemetry_store.dart`
     - Create `packages/voice_assistant_flutter/lib/src/telemetry/sqlcipher_telemetry_store.dart` (injectable DB adapter interface + Keystore/Keychain key provider interface + 7-day TTL purge + post-upload delete)
     - Add `refreshCatalog(List<CatalogEntry> entries)` helper / hook documentation in `voice_assistant_core`
     - Add unit tests verifying TTL expiration, deletion after `markSynced()`, and mandatory PII redaction before write
+  - **Spec:**
+    - Add a unique `id` field on `CorrectionDelta` and `Future<void> markSynced(List<String> deltaIds)` on `TelemetryStore` (and `NoOpTelemetryStore`).
+    - Implement `SqlCipherTelemetryStore` delegating storage/encryption to injectable DB and Keystore/Keychain key-provider interfaces, purging deltas older than 7 days, and deleting synced rows in `markSynced()`.
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
@@ -309,29 +349,31 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
   - **Files:**
     - Create `packages/voice_assistant_core/lib/src/updates/ota_model_updater.dart`
     - Create `packages/voice_assistant_core/lib/src/updates/rollback_watchdog.dart`
+    - Update `packages/voice_assistant_core/lib/src/voice_assistant_sdk.dart`
     - Export from `packages/voice_assistant_core/lib/voice_assistant_core.dart`
     - Create `packages/voice_assistant_core/test/src/updates/ota_updater_test.dart`
   - **Spec:**
     - `OtaModelUpdater`: verify SHA-256 checksum, enforce `base_model_version` compatibility tag, stage to temp file and atomically swap via POSIX `rename` (supports dynamic LoRA adapters or full-weight refreshes — never `bsdiff` on quantized merged GGUF).
     - `RollbackWatchdog`: automatically revert to last-known-good artifact on load failure or when rolling Voice Edit Rate exceeds `15%`, plus support a remote `killSwitchEnabled` flag disabling voice mutations gracefully.
-    - Unit tests using temp directories covering valid swap, bad checksum rejection, version mismatch rejection, load-failure rollback, `> 15%` Voice Edit Rate rollback, and kill-switch activation.
+    - Wire `RollbackWatchdog` and `killSwitchEnabled` into `VoiceAssistantSdk`: `startPtt()`/`feedPcm()` check the kill-switch and emit `VoiceRejected` when active, and `recordConfirmedDelta(...)` feeds the rolling Voice Edit Rate into `RollbackWatchdog`.
+    - Unit tests using temp directories covering valid swap, bad checksum rejection, version mismatch rejection, load-failure rollback, `> 15%` Voice Edit Rate rollback, and kill-switch activation in `VoiceAssistantSdk`.
   - **Verify:**
     - `dart format --output=none --set-exit-if-changed packages/`
     - `dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
     - `(cd packages/voice_assistant_core && dart test)`
   - **Commit:** `feat(core): add SHA-256 atomic OTA updater, rollback watchdog, and kill-switch`
 
-- [ ] **T17 `[SOFTWARE]` — CI/CD Workflow & v1.0 Release Readiness**
-  - **Depends on:** `T08`, `T09`, `T13`, `T14`, `T15`, `T16`
+- [ ] **T17 `[SOFTWARE]` — Local Boundary Check, Quickstart & Demo Readiness**
+  - **Depends on:** `T08`, `T09`, `T13`, `T14b`, `T15`, `T16`
   - **Files:**
-    - Create `.github/workflows/ci.yml`
+    - Create `scripts/verify_workspace.sh`
     - Create `docs/QUICKSTART.md`
     - Create `docs/PILOT_CHECKLIST.md`
   - **Spec:**
-    - GitHub Actions CI running `flutter pub get`, `dart format --output=none --set-exit-if-changed packages/`, `dart analyze --fatal-infos`, `dart test`, `flutter test`, Python benchmark/ML script tests, and an Android 16 KB `zipalign -c -P 16 -v 4` verification job placeholder/step.
+    - `scripts/verify_workspace.sh`: lightweight local verification script checking package boundary rules (no Flutter/BLoC/airline domain in `packages/voice_assistant_core`, no BLoC/airline domain in `packages/voice_assistant_flutter`, and no `.gguf`/`.onnx`/`.bin`/`.so`/`.dylib`/`.xcframework` tracked in git), plus `flutter pub get`, `dart format --output=none --set-exit-if-changed packages/`, `dart analyze --fatal-infos`, Dart/Flutter tests, and Python benchmark/ML script tests.
     - `docs/QUICKSTART.md`: minimal copy-paste consumer integration guide covering `ActionRegistry`, `ModelProvider`, `EntityResolver`, `PiiRedactor`, and `PushToTalkButton`.
     - `docs/PILOT_CHECKLIST.md`: MDM Option B/A audit, InfoSec/Legal sign-off, 75–85 dB(A) A/B acoustic QA check, 4 GB iPad Jetsam sign-off, and post-v1 C++/Rust extraction trigger criteria.
   - **Verify:**
-    - Validate YAML syntax of `.github/workflows/ci.yml` (`python3 -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"`)
-    - `flutter pub get && dart format --output=none --set-exit-if-changed packages/ && dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter`
-  - **Commit:** `ci: add GitHub Actions workflow, quickstart guide, and pilot checklist`
+    - `bash -n scripts/verify_workspace.sh`
+    - `./scripts/verify_workspace.sh`
+  - **Commit:** `chore(docs): add local workspace verification script, quickstart, and pilot checklist`
