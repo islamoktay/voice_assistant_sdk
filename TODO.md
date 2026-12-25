@@ -55,6 +55,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T04 • Added TurkishSuffixStemmer, CatalogEntry, FuzzyCatalogEntityResolver (pluggable normalizers, live updateCatalog, Levenshtein + token-prefix scoring, Turkish Unicode handling), and unit tests including 500-SKU <50ms check.`
 - `2026-12-25 • T05 • Wired full 3-stage pipeline (VAD/STT, Tier-1 fast path, lazy Tier-2 LLM with GBNF & thinking disabled), strict JSON/schema validation, nested entity resolution, host validator, idle unload watchdog, memory pressure handler, audio interruption/auto-stop events, PII-redacted telemetry helper, and integration tests.`
 - `2026-12-25 • T06 • Added 30-phrase TR/EN/code-switched benchmark corpus, stdlib Python latency/accuracy scoring harness with Turkish/English normalization, README, and unit tests.`
+- `2026-12-25 • T11 • Added PlatformAudioInputAdapter (16 kHz mono PCM, max-duration haptic auto-stop, <300ms tap discard, BT>wired>built-in routing fallback, audio-focus interruption abort, AGC/clipping guard), wired WidgetsBindingObserver memory pressure forwarding in VoiceAssistantController, and added unit/widget tests.`
 
 ## Task Queue
 
@@ -257,7 +258,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `python3 -m py_compile ml/lora_pipeline/generate_dataset.py ml/lora_pipeline/train_lora.py ml/lora_pipeline/eval_gguf.py`
   - **Commit:** `feat(ml): add TR/EN synthetic dataset and LoRA fine-tuning pipeline`
 
-- [ ] **T11 `[SOFTWARE]` — Flutter Managed Audio Capture & Cabin Guardrails**
+- [x] **T11 `[SOFTWARE]` — Flutter Managed Audio Capture & Cabin Guardrails**
   - **Depends on:** `T00`
   - **Files:**
     - Create `packages/voice_assistant_flutter/lib/src/audio/platform_audio_input_adapter.dart`

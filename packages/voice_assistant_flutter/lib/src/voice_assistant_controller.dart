@@ -1,17 +1,29 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
 /// Lightweight [ChangeNotifier] bridging [VoiceAssistantSdk] to Flutter widgets
 /// without imposing BLoC, Riverpod, or another external state library.
-class VoiceAssistantController extends ChangeNotifier {
+///
+/// Also observes [WidgetsBindingObserver.didHaveMemoryPressure] and forwards
+/// OS low-memory signals to [VoiceAssistantSdk.handleMemoryPressure].
+class VoiceAssistantController extends ChangeNotifier
+    with WidgetsBindingObserver {
   /// Creates a controller wrapping [sdk].
+  ///
+  /// When [observeMemoryPressure] is `true` (default), registers with
+  /// [WidgetsBinding.instance] to unload idle LLM weights under memory
+  /// pressure.
   VoiceAssistantController({
     required this.sdk,
     this.ownsSdk = false,
+    this.observeMemoryPressure = true,
   }) : _state = sdk.state {
     _subscription = sdk.events.listen(_handleEvent);
+    if (observeMemoryPressure) {
+      WidgetsBinding.instance.addObserver(this);
+    }
   }
 
   /// Underlying headless SDK instance.
@@ -19,6 +31,9 @@ class VoiceAssistantController extends ChangeNotifier {
 
   /// Whether [dispose] should also dispose [sdk].
   final bool ownsSdk;
+
+  /// Whether OS memory pressure callbacks are forwarded to [sdk].
+  final bool observeMemoryPressure;
 
   StreamSubscription<VoiceEvent>? _subscription;
   VoiceSessionState _state;
@@ -56,8 +71,20 @@ class VoiceAssistantController extends ChangeNotifier {
   }
 
   @override
+  void didHaveMemoryPressure() {
+    if (_disposed) {
+      return;
+    }
+    unawaited(
+        sdk.handleMemoryPressure().catchError((Object _, StackTrace __) {}));
+  }
+
+  @override
   void dispose() {
     _disposed = true;
+    if (observeMemoryPressure) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
     unawaited(_subscription?.cancel());
     if (ownsSdk) {
       unawaited(sdk.dispose());
