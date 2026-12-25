@@ -64,6 +64,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T08 • Added voice_assistant_native workspace package with stock llama.cpp dart:ffi bindings, background Isolate worker, cooperative C-heap abort flag, POSIX madvise(MADV_WILLNEED) pre-warming, sysconf(_SC_PAGESIZE) helper, NDK r28+ 16 KB Android/iOS build configs, unit tests, and opt-in desktop smoke test.`
 - `2026-12-25 • T09 • Extended NativeWorkerIsolate for lazy multi-driver STT/VAD/LLM hosting with shared C-heap abort flag; added provisional pre-T07 stock whisper.cpp SttNativeEngine (task='transcribe' enforced) and SileroVadEngine with opt-in CabinNoiseSuppressor toggle, unit/mock tests, and opt-in smoke tests.`
 - `2026-12-25 • T10 • Added ml/lora_pipeline with pure-stdlib TR/EN/CS synthetic ChatML dataset generator (thinking disabled, simulated STT noise), Unsloth/PEFT train_lora.py (--rank {8,16}, --merge), eval_gguf.py against corpus_v1.json, README, and unit tests.`
+- `2026-12-25 • T14b • Wired voice_assistant_native (LlamaCppLlmEngine, SttNativeEngine, SileroVadEngine) behind VoiceEngineProfile toggle with FileSystemModelProvider, NativeModelConfig validation, graceful demo fallback banner, and unit/widget tests in airline_crew_demo.`
 
 ## Task Queue
 
@@ -329,7 +330,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd examples/airline_crew_demo && flutter pub get && dart analyze --fatal-infos && flutter test)`
   - **Commit:** `feat(example): add airline_crew_demo reference SDK integration`
 
-- [ ] **T14b `[SOFTWARE]` — Wire Native Engines into Airline Crew Demo**
+- [x] **T14b `[SOFTWARE]` — Wire Native Engines into Airline Crew Demo**
   - **Depends on:** `T08`, `T09`, `T14`
   - **Files:**
     - Update `examples/airline_crew_demo/pubspec.yaml`

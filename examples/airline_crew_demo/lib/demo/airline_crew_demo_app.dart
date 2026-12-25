@@ -6,6 +6,7 @@ import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
 
 import '../domain/airline_action_registry.dart';
 import 'demo_voice_engines.dart';
+import 'voice_engine_bootstrap.dart';
 
 /// Record of an action explicitly confirmed by crew in Glance-and-Tap review.
 @immutable
@@ -33,20 +34,38 @@ class AirlineCrewDemoApp extends StatefulWidget {
   /// Creates an [AirlineCrewDemoApp].
   const AirlineCrewDemoApp({
     this.session,
+    this.initialEngineProfile,
+    this.nativeModelConfig,
+    this.sessionBootstrap,
     super.key,
   });
 
   /// Optional injected session for tests; created automatically when omitted.
   final AirlineDemoSession? session;
 
+  /// Optional initial engine profile override (defaults to
+  /// [resolveDefaultVoiceEngineProfile]).
+  final VoiceEngineProfile? initialEngineProfile;
+
+  /// Optional filesystem model paths used when activating
+  /// [VoiceEngineProfile.nativeOnDevice].
+  final NativeModelConfig? nativeModelConfig;
+
+  /// Optional custom bootstrapper used in tests to inject native drivers or
+  /// simulate engine initialization behavior.
+  final AirlineSessionBootstrap? sessionBootstrap;
+
   @override
   State<AirlineCrewDemoApp> createState() => _AirlineCrewDemoAppState();
 }
 
 class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
-  late final AirlineDemoSession _session;
-  late final bool _ownsSession;
+  late AirlineVoiceSession _session;
+  late bool _ownsSession;
+  late VoiceEngineProfile _requestedProfile;
+  late NativeModelConfig _nativeModelConfig;
   StreamSubscription<VoiceEvent>? _eventSubscription;
+  int _bootstrapGeneration = 0;
 
   String _activeScreenId = AirlineScreenIds.home;
   VoiceActionDraft? _pendingDraft;
@@ -58,29 +77,166 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
   @override
   void initState() {
     super.initState();
-    _ownsSession = widget.session == null;
-    _session = widget.session ?? createAirlineDemoSession();
+    _nativeModelConfig =
+        widget.nativeModelConfig ?? NativeModelConfig.fromEnvironment();
+    _requestedProfile =
+        widget.initialEngineProfile ?? resolveDefaultVoiceEngineProfile();
+
+    if (widget.session != null) {
+      _ownsSession = false;
+      _session = AirlineVoiceSession.fromDemo(
+        widget.session!,
+        nativeModelConfig: _nativeModelConfig,
+      );
+      _requestedProfile = _session.requestedProfile;
+    } else {
+      _ownsSession = true;
+      _session = _createSession(_requestedProfile);
+    }
 
     _eventSubscription =
         _session.controller.sdk.events.listen(_handleVoiceEvent);
-    unawaited(_bootstrap());
+    unawaited(_bootstrap(_session, _bootstrapGeneration));
   }
 
-  Future<void> _bootstrap() async {
-    await _session.controller.initialize();
-    _session.controller.sdk.setActiveContext(
+  AirlineVoiceSession _createSession(VoiceEngineProfile profile) {
+    final bootstrap = widget.sessionBootstrap ?? bootstrapAirlineVoiceSession;
+    return bootstrap(
+      profile: profile,
+      nativeConfig: _nativeModelConfig,
+    );
+  }
+
+  Future<void> _bootstrap(
+    AirlineVoiceSession targetSession,
+    int generation,
+  ) async {
+    try {
+      await targetSession.controller.initialize();
+      targetSession.controller.sdk.setActiveContext(
+        ScreenContext(screenId: _activeScreenId),
+      );
+      if (!mounted || generation != _bootstrapGeneration) {
+        return;
+      }
+      setState(() {
+        _statusNote = _readyStatusFor(targetSession);
+      });
+    } catch (error) {
+      if (!mounted || generation != _bootstrapGeneration) {
+        return;
+      }
+      if (targetSession.activeProfile == VoiceEngineProfile.nativeOnDevice) {
+        await _fallbackToDemoAfterInitFailure(
+          failedSession: targetSession,
+          generation: generation,
+          error: error,
+        );
+        return;
+      }
+      setState(() {
+        _statusNote = 'Initialization failed: $error';
+      });
+    }
+  }
+
+  Future<void> _fallbackToDemoAfterInitFailure({
+    required AirlineVoiceSession failedSession,
+    required int generation,
+    required Object error,
+  }) async {
+    final oldSubscription = _eventSubscription;
+    _eventSubscription = null;
+    if (oldSubscription != null) {
+      unawaited(oldSubscription.cancel());
+    }
+    if (_ownsSession) {
+      failedSession.dispose();
+    }
+
+    final message = 'Native engine initialization failed ($error). '
+        'Falling back to offline demo engines.';
+    final fallbackSession = AirlineVoiceSession.fromDemo(
+      createAirlineDemoSession(scenarios: failedSession.scenarios),
+      requestedProfile: VoiceEngineProfile.nativeOnDevice,
+      nativeModelConfig: _nativeModelConfig,
+      fallbackMessage: message,
+    );
+
+    if (!mounted || generation != _bootstrapGeneration) {
+      fallbackSession.dispose();
+      return;
+    }
+
+    _ownsSession = true;
+    _session = fallbackSession;
+    _eventSubscription =
+        fallbackSession.controller.sdk.events.listen(_handleVoiceEvent);
+
+    await fallbackSession.controller.initialize();
+    fallbackSession.controller.sdk.setActiveContext(
       ScreenContext(screenId: _activeScreenId),
     );
-    if (!mounted) {
+    if (!mounted || generation != _bootstrapGeneration) {
       return;
     }
     setState(() {
-      _statusNote = 'Ready (offline demo engines)';
+      _statusNote = _readyStatusFor(fallbackSession);
     });
+  }
+
+  String _readyStatusFor(AirlineVoiceSession session) {
+    if (session.isUsingFallback) {
+      return 'Fallback active (offline demo engines)';
+    }
+    return session.activeProfile == VoiceEngineProfile.nativeOnDevice
+        ? 'Ready (native on-device engines)'
+        : 'Ready (offline demo engines)';
+  }
+
+  void _switchProfile(VoiceEngineProfile profile) {
+    if (profile == _requestedProfile) {
+      return;
+    }
+
+    final generation = ++_bootstrapGeneration;
+    final previousSession = _session;
+    final ownedPrevious = _ownsSession;
+    final oldSubscription = _eventSubscription;
+    _eventSubscription = null;
+    if (oldSubscription != null) {
+      unawaited(oldSubscription.cancel());
+    }
+    if (ownedPrevious) {
+      previousSession.dispose();
+    }
+
+    final nextSession = _createSession(profile);
+    if (!mounted || generation != _bootstrapGeneration) {
+      nextSession.dispose();
+      return;
+    }
+
+    setState(() {
+      _requestedProfile = profile;
+      _ownsSession = true;
+      _session = nextSession;
+      _pendingDraft = null;
+      _pendingLowConfidence = null;
+      _pendingRejected = null;
+      _statusNote = profile == VoiceEngineProfile.nativeOnDevice
+          ? 'Initializing native on-device engines...'
+          : 'Initializing offline demo engines...';
+    });
+
+    _eventSubscription =
+        nextSession.controller.sdk.events.listen(_handleVoiceEvent);
+    unawaited(_bootstrap(nextSession, generation));
   }
 
   @override
   void dispose() {
+    _bootstrapGeneration++;
     unawaited(_eventSubscription?.cancel());
     if (_ownsSession) {
       _session.dispose();
@@ -130,10 +286,18 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
   }
 
   Future<void> _runScenario(DemoSampleUtterance scenario) async {
+    final selectScenario = _session.setSelectedScenario;
+    if (selectScenario == null) {
+      setState(() {
+        _statusNote = 'Simulated scenarios require demo engines; '
+            'use Push-to-Talk in native mode.';
+      });
+      return;
+    }
     if (_session.controller.sdk.state == VoiceSessionState.uninitialized) {
       await _session.controller.initialize();
     }
-    _session.setSelectedScenario(scenario);
+    selectScenario(scenario);
     if (_activeScreenId != scenario.screenId) {
       _selectScreen(scenario.screenId);
     }
@@ -317,6 +481,55 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Text(
+                  'Engine Profile',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    ChoiceChip(
+                      key: const ValueKey<String>('engine_profile_demo'),
+                      label: const Text('Demo (Fake)'),
+                      selected: _requestedProfile == VoiceEngineProfile.demo,
+                      onSelected: (_) =>
+                          _switchProfile(VoiceEngineProfile.demo),
+                    ),
+                    ChoiceChip(
+                      key: const ValueKey<String>('engine_profile_native'),
+                      label: const Text('Native (On-Device)'),
+                      selected: _requestedProfile ==
+                          VoiceEngineProfile.nativeOnDevice,
+                      onSelected: (_) =>
+                          _switchProfile(VoiceEngineProfile.nativeOnDevice),
+                    ),
+                  ],
+                ),
+                if (_session.fallbackMessage != null) ...<Widget>[
+                  const SizedBox(height: 12),
+                  Card(
+                    key: const ValueKey<String>('native_fallback_banner'),
+                    color: Theme.of(context).colorScheme.tertiaryContainer,
+                    child: ListTile(
+                      dense: true,
+                      leading: Icon(
+                        Icons.warning_amber_rounded,
+                        color:
+                            Theme.of(context).colorScheme.onTertiaryContainer,
+                      ),
+                      title: Text(
+                        _session.fallbackMessage!,
+                        style: TextStyle(
+                          color:
+                              Theme.of(context).colorScheme.onTertiaryContainer,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Text(
                   'Active Screen',
                   style: Theme.of(context).textTheme.titleSmall,
                 ),
@@ -358,7 +571,9 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
                       ActionChip(
                         key: ValueKey<String>('scenario_chip_${scenario.id}'),
                         label: Text(scenario.label),
-                        onPressed: () => unawaited(_runScenario(scenario)),
+                        onPressed: _session.setSelectedScenario == null
+                            ? null
+                            : () => unawaited(_runScenario(scenario)),
                       ),
                   ],
                 ),
@@ -382,8 +597,17 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
                 if (_pendingRejected != null)
                   VoiceRejectedRetryBar.fromEvent(
                     event: _pendingRejected!,
-                    onRetry: () =>
-                        unawaited(_runScenario(_session.selectedScenario())),
+                    onRetry: () {
+                      final getSelected = _session.selectedScenario;
+                      if (getSelected != null) {
+                        unawaited(_runScenario(getSelected()));
+                      } else {
+                        setState(() {
+                          _pendingRejected = null;
+                          _statusNote = 'Press and hold Push-to-Talk to retry';
+                        });
+                      }
+                    },
                     onQuickEdit: () {
                       setState(() {
                         _pendingRejected = null;
