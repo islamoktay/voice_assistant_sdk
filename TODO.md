@@ -58,6 +58,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T11 • Added PlatformAudioInputAdapter (16 kHz mono PCM, max-duration haptic auto-stop, <300ms tap discard, BT>wired>built-in routing fallback, audio-focus interruption abort, AGC/clipping guard), wired WidgetsBindingObserver memory pressure forwarding in VoiceAssistantController, and added unit/widget tests.`
 - `2026-12-25 • T12 • Added opt-in PttHardwareTrigger, PttHardwareEvent, PttHardwareEventSource, EventChannelPttHardwareEventSource (Android Active Key / Bluetooth headset PTT with repeat debouncing and cross-source hold protection), handleKeyEvent adapter, and unit tests.`
 - `2026-12-25 • T13 • Added GlanceAndTapDraftSheet, LowConfidenceQuickPickChips, and VoiceRejectedRetryBar HITL widgets with accessibility semantics, exports, and widget tests.`
+- `2026-12-25 • T14 • Added standalone examples/airline_crew_demo reference app with airline action registry, TurkishSuffixStemmer catering SKU resolver, seat/location + qty>20 validator, manifest PII redactor, HITL UI flow, and unit/widget/boundary tests.`
 
 ## Task Queue
 
@@ -312,7 +313,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_flutter && flutter test)`
   - **Commit:** `feat(flutter): add Glance-and-Tap, quick-pick, and retry UI widgets`
 
-- [ ] **T14 `[SOFTWARE]` — Airline Crew Reference App (`examples/airline_crew_demo`)**
+- [x] **T14 `[SOFTWARE]` — Airline Crew Reference App (`examples/airline_crew_demo`)**
   - **Depends on:** `T05`, `T13`
   - **Files:**
     - Create `examples/airline_crew_demo/` Flutter app referencing `voice_assistant_core` and `voice_assistant_flutter` via path dependencies

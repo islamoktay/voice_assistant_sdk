@@ -1,0 +1,31 @@
+name: airline_crew_demo
+description: Reference airline crew Flutter app demonstrating offline-first voice_assistant_core and voice_assistant_flutter integration.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  voice_assistant_core:
+    path: ../../packages/voice_assistant_core
+  voice_assistant_flutter:
+    path: ../../packages/voice_assistant_flutter
+
+# Required because examples/airline_crew_demo lives outside the root Pub
+# workspace, while voice_assistant_flutter declares a workspace-resolved
+# constraint on voice_assistant_core.
+dependency_overrides:
+  voice_assistant_core:
+    path: ../../packages/voice_assistant_core
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
