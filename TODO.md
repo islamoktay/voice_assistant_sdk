@@ -63,6 +63,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
 - `2026-12-25 • T16 • Added pure-Dart streaming Sha256, OtaModelUpdater (SHA-256, base_model_version, bsdiff rejection, backup + atomic POSIX rename), RollbackWatchdog (load-failure & >15% Voice Edit Rate rollback, kill-switch), VoiceAssistantSdk integration, and unit tests.`
 - `2026-12-25 • T08 • Added voice_assistant_native workspace package with stock llama.cpp dart:ffi bindings, background Isolate worker, cooperative C-heap abort flag, POSIX madvise(MADV_WILLNEED) pre-warming, sysconf(_SC_PAGESIZE) helper, NDK r28+ 16 KB Android/iOS build configs, unit tests, and opt-in desktop smoke test.`
 - `2026-12-25 • T09 • Extended NativeWorkerIsolate for lazy multi-driver STT/VAD/LLM hosting with shared C-heap abort flag; added provisional pre-T07 stock whisper.cpp SttNativeEngine (task='transcribe' enforced) and SileroVadEngine with opt-in CabinNoiseSuppressor toggle, unit/mock tests, and opt-in smoke tests.`
+- `2026-12-25 • T10 • Added ml/lora_pipeline with pure-stdlib TR/EN/CS synthetic ChatML dataset generator (thinking disabled, simulated STT noise), Unsloth/PEFT train_lora.py (--rank {8,16}, --merge), eval_gguf.py against corpus_v1.json, README, and unit tests.`
 
 ## Task Queue
 
@@ -248,7 +249,7 @@ Update this table when `T07` (or explicit stakeholder sign-off) locks a choice.
     - `(cd packages/voice_assistant_native && dart test)`
   - **Commit:** `feat(native): add stock STT and Silero VAD FFI drivers`
 
-- [ ] **T10 `[SOFTWARE]` — Bilingual Synthetic Data & LoRA Fine-Tuning Pipeline**
+- [x] **T10 `[SOFTWARE]` — Bilingual Synthetic Data & LoRA Fine-Tuning Pipeline**
   - **Depends on:** `T07`
   - **Files:**
     - Create `ml/lora_pipeline/README.md`
