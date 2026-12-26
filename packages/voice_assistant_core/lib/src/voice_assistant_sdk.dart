@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import 'audio/pcm_resampler.dart';
 import 'config/voice_runtime_config.dart';
 import 'contracts/action_registry.dart';
 import 'contracts/audio_input_adapter.dart';
@@ -371,9 +372,17 @@ class VoiceAssistantSdk {
     _currentProcessingRequestId = requestId;
     _setState(VoiceSessionState.processing);
 
+    final normalizedSamples = sampleRateHz == PcmResampler.targetSampleRateHz
+        ? samples
+        : PcmResampler.resample(
+            samples,
+            fromSampleRateHz: sampleRateHz,
+            toSampleRateHz: PcmResampler.targetSampleRateHz,
+          );
+
     final pipelineFuture = _runPipeline(
-      samples: samples,
-      sampleRateHz: sampleRateHz,
+      samples: normalizedSamples,
+      sampleRateHz: PcmResampler.targetSampleRateHz,
       requestId: requestId,
       requestContext: requestContext,
       stopwatch: stopwatch,

@@ -4,6 +4,50 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
 
+class _FakeRoutableAudioSource implements RoutableWakeWordAudioStreamSource {
+  _FakeRoutableAudioSource({
+    required this.availableRoutes,
+    this.currentSampleRateHz = 16000,
+  });
+
+  final StreamController<Int16List> controller =
+      StreamController<Int16List>.broadcast();
+  final StreamController<List<AudioInputRoute>> routeChangesController =
+      StreamController<List<AudioInputRoute>>.broadcast();
+
+  List<AudioInputRoute> availableRoutes;
+  final List<AudioInputRoute> selectedRoutes = <AudioInputRoute>[];
+
+  @override
+  int currentSampleRateHz;
+
+  @override
+  Stream<Int16List> startFrameStream({int sampleRateHz = 16000}) =>
+      controller.stream;
+
+  @override
+  Future<void> stopFrameStream() async {}
+
+  @override
+  Future<List<AudioInputRoute>> getAvailableRoutes() async =>
+      List<AudioInputRoute>.from(availableRoutes);
+
+  @override
+  Future<void> selectInputRoute(AudioInputRoute route) async {
+    selectedRoutes.add(route);
+  }
+
+  @override
+  Stream<List<AudioInputRoute>>? get routeChanges =>
+      routeChangesController.stream;
+
+  @override
+  Future<void> dispose() async {
+    await controller.close();
+    await routeChangesController.close();
+  }
+}
+
 class _FakeAudioSource implements WakeWordAudioStreamSource {
   final StreamController<Int16List> controller =
       StreamController<Int16List>.broadcast();
@@ -376,6 +420,85 @@ void main() {
     await trigger.stop();
     expect(trigger.state, WakeWordTriggerState.stopped);
     expect(source.stopCount, greaterThanOrEqualTo(1));
+
+    trigger.dispose();
+    controller.dispose();
+    await source.dispose();
+  });
+
+  test(
+      'selects wireless headphones, hot-swaps on disconnect, and resamples 8 kHz HFP',
+      () async {
+    final wakeStt = _FakeSttEngine(<String>['Hey App, open inventory']);
+    final sdkStt = _FakeSttEngine(<String>['unused']);
+    final source = _FakeRoutableAudioSource(
+      availableRoutes: <AudioInputRoute>[
+        AudioInputRoute.builtInMic,
+        AudioInputRoute.bluetoothHeadset,
+        AudioInputRoute.bluetoothLeHeadset,
+      ],
+      currentSampleRateHz: 8000,
+    );
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(sttModelPath: '/s', llmModelPath: '/l'),
+      ),
+      actionRegistry: registry,
+      sttEngine: sdkStt,
+      validateModelFiles: false,
+    );
+    final controller = VoiceAssistantController(
+      sdk: sdk,
+      ownsSdk: true,
+      observeMemoryPressure: false,
+    );
+    await controller.initialize();
+
+    final routeTransitions = <String>[];
+    final trigger = WakeWordTrigger(
+      controller: controller,
+      engine: SttWakeWordEngine(
+        sttEngine: wakeStt,
+        checkInterval: const Duration(milliseconds: 500),
+      ),
+      config: WakeWordConfig(wakePhrases: <String>['hey app']),
+      audioSource: source,
+      enableHapticFeedback: false,
+      onRouteChanged: (AudioInputRoute prev, AudioInputRoute next) {
+        routeTransitions.add('${prev.name}->${next.name}');
+      },
+    );
+
+    await trigger.start();
+    expect(trigger.currentRoute, equals(AudioInputRoute.bluetoothLeHeadset));
+    expect(trigger.currentRoute.isWireless, isTrue);
+
+    // 500 ms at 8 kHz HFP CVSD (4000 samples) -> resampled & detected.
+    source.controller.add(_tone(4000));
+    await _flush();
+    expect(controller.lastEvent, isA<VoiceActionDraft>());
+
+    // Wireless earbuds disconnect -> falls back cleanly to built-in mic.
+    source.routeChangesController
+        .add(const <AudioInputRoute>[AudioInputRoute.builtInMic]);
+    await _flush();
+    expect(trigger.currentRoute, equals(AudioInputRoute.builtInMic));
+
+    // Classic Bluetooth headset reconnects -> hot-swaps back to wireless.
+    source.routeChangesController.add(const <AudioInputRoute>[
+      AudioInputRoute.builtInMic,
+      AudioInputRoute.bluetoothHeadset,
+    ]);
+    await _flush();
+    expect(trigger.currentRoute, equals(AudioInputRoute.bluetoothHeadset));
+    expect(
+      routeTransitions,
+      equals(<String>[
+        'builtInMic->bluetoothLeHeadset',
+        'bluetoothLeHeadset->builtInMic',
+        'builtInMic->bluetoothHeadset',
+      ]),
+    );
 
     trigger.dispose();
     controller.dispose();

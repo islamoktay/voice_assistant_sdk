@@ -1,6 +1,7 @@
 /// Headless pure-Dart core for the offline-first voice assistant SDK.
 library;
 
+export 'src/audio/pcm_resampler.dart';
 export 'src/config/voice_runtime_config.dart';
 export 'src/contracts/action_registry.dart';
 export 'src/contracts/audio_input_adapter.dart';

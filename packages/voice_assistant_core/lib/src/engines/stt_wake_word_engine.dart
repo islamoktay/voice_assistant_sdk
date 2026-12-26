@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../audio/pcm_resampler.dart';
 import '../contracts/wake_word_engine.dart';
 import 'stt_engine.dart';
 import 'vad_engine.dart';
@@ -107,15 +108,24 @@ class SttWakeWordEngine implements WakeWordEngine {
       return null;
     }
 
-    final rms = computePcm16Rms(pcmFrame);
+    final targetRate = config.sampleRateHz;
+    final normalizedFrame = sampleRateHz == targetRate
+        ? pcmFrame
+        : PcmResampler.resample(
+            pcmFrame,
+            fromSampleRateHz: sampleRateHz,
+            toSampleRateHz: targetRate,
+          );
+
+    final rms = computePcm16Rms(normalizedFrame);
     final isSpeechFrame = rms >= config.speechEnergyThreshold;
 
     if (!isSpeechFrame && !_hasActiveSpeech) {
       return null;
     }
 
-    _appendSamples(pcmFrame);
-    _samplesSinceLastCheck += pcmFrame.length;
+    _appendSamples(normalizedFrame);
+    _samplesSinceLastCheck += normalizedFrame.length;
 
     final speechJustEnded = !isSpeechFrame && _hasActiveSpeech;
     if (isSpeechFrame) {
@@ -137,14 +147,14 @@ class SttWakeWordEngine implements WakeWordEngine {
     final vad = vadEngine;
     final speechAudio = vad == null
         ? window
-        : await vad.trimSilence(window, sampleRateHz: sampleRateHz);
+        : await vad.trimSilence(window, sampleRateHz: targetRate);
     if (_disposed || speechAudio.isEmpty) {
       return null;
     }
 
     final transcription = await sttEngine.transcribe(
       speechAudio,
-      sampleRateHz: sampleRateHz,
+      sampleRateHz: targetRate,
       forcedLanguage: forcedLanguage,
     );
     if (_disposed) {

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
+import '../audio/platform_audio_input_adapter.dart';
 import '../voice_assistant_controller.dart';
 
 /// Injectable continuous mono 16-bit PCM frame stream consumed by
@@ -19,6 +20,25 @@ abstract interface class WakeWordAudioStreamSource {
 
   /// Releases underlying audio resources permanently.
   Future<void> dispose();
+}
+
+/// Optional extension of [WakeWordAudioStreamSource] supporting wireless
+/// Bluetooth headphone routing (BLE Audio / Classic HFP), live hot-swap, and
+/// variable hardware sample rates (e.g., 8 kHz HFP CVSD, 24/48 kHz earbuds).
+abstract interface class RoutableWakeWordAudioStreamSource
+    implements WakeWordAudioStreamSource {
+  /// Queries currently connected audio input routes.
+  Future<List<AudioInputRoute>> getAvailableRoutes();
+
+  /// Requests switching continuous capture to [route].
+  Future<void> selectInputRoute(AudioInputRoute route);
+
+  /// Optional broadcast stream of updated available input routes.
+  Stream<List<AudioInputRoute>>? get routeChanges;
+
+  /// Actual sample rate currently delivered by [startFrameStream] (for example,
+  /// `8000` on Bluetooth HFP CVSD, `16000` on mSBC, or `48000` on BLE Audio).
+  int get currentSampleRateHz;
 }
 
 /// Lifecycle state of [WakeWordTrigger].
@@ -59,6 +79,8 @@ class WakeWordTrigger extends ChangeNotifier {
     required this.audioSource,
     this.processTrailingTranscriptImmediately = true,
     this.minTrailingWordsForImmediateDispatch = 2,
+    this.preferredRouteOrder = AudioCaptureConfig.defaultRoutePriority,
+    this.onRouteChanged,
     this.onWakeWordDetected,
     this.onError,
     Future<void> Function()? onHapticTrigger,
@@ -95,6 +117,14 @@ class WakeWordTrigger extends ChangeNotifier {
   /// Optional callback invoked each time a wake phrase is detected.
   final ValueChanged<WakeWordDetection>? onWakeWordDetected;
 
+  /// Priority order used when [audioSource] implements
+  /// [RoutableWakeWordAudioStreamSource].
+  final List<AudioInputRoute> preferredRouteOrder;
+
+  /// Optional callback invoked when the active input route changes (for
+  /// example, wireless earbuds connecting or disconnecting mid-session).
+  final AudioRouteChangedCallback? onRouteChanged;
+
   /// Optional error callback for stream or inference failures.
   final void Function(Object error, StackTrace stackTrace)? onError;
 
@@ -107,8 +137,10 @@ class WakeWordTrigger extends ChangeNotifier {
   final Queue<Int16List> _frameQueue = Queue<Int16List>();
 
   StreamSubscription<Int16List>? _frameSub;
+  StreamSubscription<List<AudioInputRoute>>? _routeSub;
   WakeWordTriggerState _state = WakeWordTriggerState.stopped;
   WakeWordDetection? _lastDetection;
+  AudioInputRoute _currentRoute = AudioInputRoute.builtInMic;
   bool _running = false;
   bool _manuallyPaused = false;
   bool _pumping = false;
@@ -129,6 +161,19 @@ class WakeWordTrigger extends ChangeNotifier {
   /// Most recent wake-word detection emitted by this trigger, if any.
   WakeWordDetection? get lastDetection => _lastDetection;
 
+  /// Currently selected input route (always [AudioInputRoute.builtInMic] when
+  /// [audioSource] is not a [RoutableWakeWordAudioStreamSource]).
+  AudioInputRoute get currentRoute => _currentRoute;
+
+  int get _activeSampleRateHz {
+    final source = audioSource;
+    if (source is RoutableWakeWordAudioStreamSource &&
+        source.currentSampleRateHz > 0) {
+      return source.currentSampleRateHz;
+    }
+    return config.sampleRateHz;
+  }
+
   /// Broadcast stream of wake-word detections.
   Stream<WakeWordDetection> get detections => _detectionsController.stream;
 
@@ -147,6 +192,22 @@ class WakeWordTrigger extends ChangeNotifier {
     _running = true;
     _manuallyPaused = false;
     _resetCaptureBuffer();
+
+    final source = audioSource;
+    if (source is RoutableWakeWordAudioStreamSource) {
+      await _resolveAndSelectBestRoute(source);
+      if (_disposed || !_running) {
+        return;
+      }
+      final routeStream = source.routeChanges;
+      if (routeStream != null) {
+        _routeSub = routeStream.listen(
+          (List<AudioInputRoute> routes) =>
+              unawaited(_applyRouteUpdate(source, routes)),
+          onError: _reportError,
+        );
+      }
+    }
 
     final stream = audioSource.startFrameStream(
       sampleRateHz: config.sampleRateHz,
@@ -177,6 +238,9 @@ class WakeWordTrigger extends ChangeNotifier {
     final sub = _frameSub;
     _frameSub = null;
     await sub?.cancel();
+    final routeSub = _routeSub;
+    _routeSub = null;
+    await routeSub?.cancel();
     await audioSource.stopFrameStream();
 
     if (!_disposed) {
@@ -220,6 +284,8 @@ class WakeWordTrigger extends ChangeNotifier {
     controller.removeListener(_onControllerChanged);
     unawaited(_frameSub?.cancel());
     _frameSub = null;
+    unawaited(_routeSub?.cancel());
+    _routeSub = null;
     unawaited(
         audioSource.stopFrameStream().catchError((Object _, StackTrace __) {}));
     unawaited(_detectionsController.close());
@@ -285,7 +351,7 @@ class WakeWordTrigger extends ChangeNotifier {
   Future<void> _handleWakeFrame(Int16List frame) async {
     final detection = await engine.processFrame(
       frame,
-      sampleRateHz: config.sampleRateHz,
+      sampleRateHz: _activeSampleRateHz,
     );
     if (detection == null || _disposed || !_running) {
       return;
@@ -347,14 +413,13 @@ class WakeWordTrigger extends ChangeNotifier {
       _captureTrailingSilenceSamples += frame.length;
     }
 
+    final activeRate = _activeSampleRateHz;
     final silenceStopSamples =
-        (config.sampleRateHz * config.silenceStopTimeout.inMilliseconds) ~/
-            1000;
+        (activeRate * config.silenceStopTimeout.inMilliseconds) ~/ 1000;
     final maxCommandSamples =
-        (config.sampleRateHz * config.maxCommandDuration.inMilliseconds) ~/
-            1000;
+        (activeRate * config.maxCommandDuration.inMilliseconds) ~/ 1000;
     final noSpeechSamples =
-        (config.sampleRateHz * config.noSpeechTimeout.inMilliseconds) ~/ 1000;
+        (activeRate * config.noSpeechTimeout.inMilliseconds) ~/ 1000;
 
     if (!_captureSawSpeech && _captureTotalSamples >= noSpeechSamples) {
       _resetCaptureBuffer();
@@ -379,7 +444,7 @@ class WakeWordTrigger extends ChangeNotifier {
     try {
       await controller.sdk.feedPcm(
         utterance,
-        sampleRateHz: config.sampleRateHz,
+        sampleRateHz: activeRate,
       );
     } catch (error, stackTrace) {
       _reportError(error, stackTrace);
@@ -409,5 +474,67 @@ class WakeWordTrigger extends ChangeNotifier {
 
   void _reportError(Object error, StackTrace stackTrace) {
     onError?.call(error, stackTrace);
+  }
+
+  Future<void> _resolveAndSelectBestRoute(
+    RoutableWakeWordAudioStreamSource source,
+  ) async {
+    List<AudioInputRoute> available;
+    try {
+      available = await source.getAvailableRoutes();
+    } catch (_) {
+      available = const <AudioInputRoute>[AudioInputRoute.builtInMic];
+    }
+    await _selectFirstWorkingRoute(source, available);
+  }
+
+  Future<void> _applyRouteUpdate(
+    RoutableWakeWordAudioStreamSource source,
+    List<AudioInputRoute> availableRoutes,
+  ) async {
+    if (_disposed || !_running) {
+      return;
+    }
+    await _selectFirstWorkingRoute(source, availableRoutes);
+  }
+
+  Future<void> _selectFirstWorkingRoute(
+    RoutableWakeWordAudioStreamSource source,
+    List<AudioInputRoute> availableRoutes,
+  ) async {
+    final available = availableRoutes.toSet();
+    final ordered = <AudioInputRoute>[];
+    for (final candidate in preferredRouteOrder) {
+      if (available.contains(candidate) && !ordered.contains(candidate)) {
+        ordered.add(candidate);
+      }
+    }
+    if (!ordered.contains(AudioInputRoute.builtInMic)) {
+      ordered.add(AudioInputRoute.builtInMic);
+    }
+
+    for (final candidate in ordered) {
+      if (candidate == _currentRoute) {
+        return;
+      }
+      try {
+        await source.selectInputRoute(candidate);
+        _setCurrentRoute(candidate);
+        return;
+      } catch (_) {
+        // Fall back to next-highest available route (e.g., BLE -> SCO -> mic).
+      }
+    }
+    _setCurrentRoute(AudioInputRoute.builtInMic);
+  }
+
+  void _setCurrentRoute(AudioInputRoute next) {
+    if (_currentRoute == next || _disposed) {
+      return;
+    }
+    final previous = _currentRoute;
+    _currentRoute = next;
+    onRouteChanged?.call(previous, next);
+    notifyListeners();
   }
 }

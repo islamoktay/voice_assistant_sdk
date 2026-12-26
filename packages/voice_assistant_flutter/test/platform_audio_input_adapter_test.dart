@@ -541,6 +541,32 @@ void main() {
       );
       await fallbackAdapter.dispose();
     });
+
+    test(
+        'prioritizes BLE Audio ahead of Classic Bluetooth, wired, and built-in',
+        () {
+      expect(
+        AudioInputRoute.bluetoothLeHeadset.isWireless,
+        isTrue,
+      );
+      expect(
+        AudioInputRoute.bluetoothHeadset.isWireless,
+        isTrue,
+      );
+      expect(
+        AudioInputRoute.wiredHeadset.isWireless,
+        isFalse,
+      );
+      expect(
+        PlatformAudioInputAdapter.selectPreferredRoute(<AudioInputRoute>[
+          AudioInputRoute.builtInMic,
+          AudioInputRoute.wiredHeadset,
+          AudioInputRoute.bluetoothHeadset,
+          AudioInputRoute.bluetoothLeHeadset,
+        ]),
+        equals(AudioInputRoute.bluetoothLeHeadset),
+      );
+    });
   });
 
   group('VoiceAssistantController memory pressure forwarding', () {

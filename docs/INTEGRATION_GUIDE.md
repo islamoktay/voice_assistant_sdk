@@ -970,6 +970,47 @@ final wakeTrigger = WakeWordTrigger(
 - **Two-step:** Saying `"Hey MyApp"` pauses briefly, captures the follow-up command until `silenceStopTimeout` (or `maxCommandDuration`), and dispatches via `sdk.feedPcm(...)`.
 - **PTT priority & HITL safety:** Pressing manual PTT automatically pauses wake-word scanning and resumes afterward. Wake-word commands still emit `VoiceActionDraft`, `VoiceLowConfidence`, or `VoiceRejected` — never auto-committing mutations.
 
+### Wireless Bluetooth Headphones (AirPods, Galaxy Buds, BLE Audio, Jabra)
+
+Both `PlatformAudioInputAdapter` (PTT) and `WakeWordTrigger` (when using `RoutableWakeWordAudioStreamSource`) prioritize wireless headphones automatically:
+
+1. `AudioInputRoute.bluetoothLeHeadset` (BLE Audio / LC3)
+2. `AudioInputRoute.bluetoothHeadset` (Classic HFP / SCO earbuds & headsets)
+3. `AudioInputRoute.wiredHeadset` (3.5 mm / USB-C)
+4. `AudioInputRoute.builtInMic` (automatic fallback on disconnect)
+
+`VoiceAssistantSdk.feedPcm(...)` and `SttWakeWordEngine.processFrame(...)` automatically resample non-16 kHz Bluetooth audio (`8 kHz` HFP CVSD, `24 kHz` AirPods wideband, `44.1 kHz`, `48 kHz` BLE Audio) to `16 kHz` mono PCM via `PcmResampler` — no extra conversion needed in your app.
+
+#### Android Audio Session (Kotlin)
+
+- Request `BLUETOOTH_CONNECT` at runtime on Android 12+ (API 31+) alongside `RECORD_AUDIO`.
+- Configure `audioManager.mode = AudioManager.MODE_IN_COMMUNICATION`.
+- **API 31+:** Call `audioManager.setCommunicationDevice(device)` preferring `TYPE_BLE_HEADSET`, then `TYPE_BLUETOOTH_SCO`, then `TYPE_WIRED_HEADSET`.
+- **API 26–30:** Fall back to `audioManager.startBluetoothSco()` / `stopBluetoothSco()`.
+- Register `AudioDeviceCallback` to push route changes into `routeChanges`.
+- Forward `KeyEvent.KEYCODE_HEADSETHOOK` / `KEYCODE_MEDIA_PLAY_PAUSE` to the `voice_assistant_flutter/hardware_ptt` `EventChannel` (`source: 'bluetooth_headset'`) for earbud button PTT.
+
+#### iOS Audio Session (Swift)
+
+```swift
+let session = AVAudioSession.sharedInstance()
+try session.setCategory(
+  .playAndRecord,
+  mode: .voiceChat,
+  options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+)
+if let btInput = session.availableInputs?.first(where: {
+  $0.portType == .bluetoothLE || $0.portType == .bluetoothHFP
+}) {
+  try session.setPreferredInput(btInput)
+}
+try session.setActive(true)
+```
+
+Observe `AVAudioSession.routeChangeNotification` to push hot-swap updates into `routeChanges`, and bind `MPRemoteCommandCenter.shared().togglePlayPauseCommand` to trigger earbud button PTT.
+
+> **Hardware warmup note:** Classic Bluetooth HFP/SCO headsets take ~150–300 ms to open the microphone link when switching from media playback to capture; keeping `MODE_IN_COMMUNICATION` / `.voiceChat` active while listening avoids clipping the first syllable.
+
 ---
 
 ## 8. OTA Updates, Rollback Watchdog & Kill-Switch

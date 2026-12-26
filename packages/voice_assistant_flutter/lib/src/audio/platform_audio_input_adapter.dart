@@ -8,7 +8,10 @@ import 'package:voice_assistant_core/voice_assistant_core.dart';
 
 /// Audio input hardware routes ordered by deterministic cabin priority.
 enum AudioInputRoute {
-  /// Bluetooth headset or hands-free microphone (highest priority).
+  /// Bluetooth LE Audio (LC3) wireless earbuds or headset (highest priority).
+  bluetoothLeHeadset,
+
+  /// Bluetooth Classic HFP/SCO headset or wireless earbuds.
   bluetoothHeadset,
 
   /// Wired 3.5 mm or USB-C headset microphone.
@@ -16,6 +19,14 @@ enum AudioInputRoute {
 
   /// Device built-in microphone (graceful fallback).
   builtInMic,
+}
+
+/// Convenience helpers for [AudioInputRoute].
+extension AudioInputRouteX on AudioInputRoute {
+  /// Whether this route corresponds to wireless Bluetooth headphones/headset.
+  bool get isWireless =>
+      this == AudioInputRoute.bluetoothLeHeadset ||
+      this == AudioInputRoute.bluetoothHeadset;
 }
 
 /// Reason reported by an [AudioInputBackend] when capture is interrupted.
@@ -171,6 +182,7 @@ class AudioCaptureConfig {
 
   /// Default deterministic input routing priority.
   static const List<AudioInputRoute> defaultRoutePriority = <AudioInputRoute>[
+    AudioInputRoute.bluetoothLeHeadset,
     AudioInputRoute.bluetoothHeadset,
     AudioInputRoute.wiredHeadset,
     AudioInputRoute.builtInMic,
