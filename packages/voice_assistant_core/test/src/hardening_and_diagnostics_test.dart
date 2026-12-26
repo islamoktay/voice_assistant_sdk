@@ -230,6 +230,52 @@ class _FailingOnceLlm implements LlmEngine {
   }
 }
 
+class _SimpleNameRedactor implements PiiRedactor {
+  const _SimpleNameRedactor();
+
+  @override
+  String redact(String transcript) => transcript.replaceAll('Ahmet', '[NAME]');
+}
+
+class _InMemoryCaptureTelemetryStore extends NoOpTelemetryStore {
+  final List<CorrectionDelta> deltas = <CorrectionDelta>[];
+
+  @override
+  Future<void> recordDelta(CorrectionDelta delta) async {
+    deltas.add(delta);
+  }
+}
+
+class _ThrowingLlm implements LlmEngine {
+  bool _loaded = true;
+
+  @override
+  bool get isLoaded => _loaded;
+
+  @override
+  Future<void> load(ModelBundlePaths paths, VoiceRuntimeConfig config) async {
+    _loaded = true;
+  }
+
+  @override
+  Future<void> preWarm() async {}
+
+  @override
+  Future<LlmGenerationResult> generate(LlmGenerationRequest request) async {
+    throw StateError('Simulated native context overflow');
+  }
+
+  @override
+  Future<void> unload() async {
+    _loaded = false;
+  }
+
+  @override
+  Future<void> dispose() async {
+    _loaded = false;
+  }
+}
+
 void main() {
   test(
       'VoiceLogBuffer enforces ring cap, minLevel, and swallows handler errors',
@@ -778,5 +824,172 @@ void main() {
       message: 'Mic denied',
     );
     expect(event.reason, VoiceRejectionReason.permissionDenied);
+  });
+
+  test('recordConfirmedDelta redacts PII recursively inside action payloads',
+      () async {
+    final store = _InMemoryCaptureTelemetryStore();
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      piiRedactor: const _SimpleNameRedactor(),
+      telemetryStore: store,
+      validateModelFiles: false,
+    );
+    addTearDown(sdk.dispose);
+    await sdk.initialize();
+
+    await sdk.recordConfirmedDelta(
+      module: 'notes',
+      rawTranscript: 'Ahmet note',
+      predictedAction: <String, Object?>{
+        'tool': 'add_note',
+        'args': <String, Object?>{
+          'note': 'Call Ahmet',
+          'tags': <Object?>['Ahmet', 42],
+        },
+      },
+      actualAction: <String, Object?>{
+        'tool': 'add_note',
+        'args': <String, Object?>{'note': 'Email Ahmet'},
+      },
+      deltaType: 'EDITED',
+    );
+
+    final saved = store.deltas.single;
+    expect(saved.redactedTranscript, '[NAME] note');
+    final predArgs = saved.predictedAction['args']! as Map<String, Object?>;
+    expect(predArgs['note'], 'Call [NAME]');
+    expect(predArgs['tags'], <Object?>['[NAME]', 42]);
+    final actArgs = saved.actualAction['args']! as Map<String, Object?>;
+    expect(actArgs['note'], 'Email [NAME]');
+  });
+
+  test('initialize records load failure once when rollback cannot revert',
+      () async {
+    final rollbackEvents = <RollbackEvent>[];
+    final watchdog = RollbackWatchdog();
+    final sub = watchdog.onRollback.listen(rollbackEvents.add);
+    addTearDown(() async {
+      await sub.cancel();
+      await watchdog.dispose();
+    });
+
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/override/bad_stt.bin',
+          llmModelPath: '/base/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      sttEngine: _FailingOnceStt(),
+      rollbackWatchdog: watchdog,
+      validateModelFiles: false,
+    );
+    addTearDown(sdk.dispose);
+
+    await expectLater(sdk.initialize(), throwsA(isA<StateError>()));
+    await Future<void>.delayed(Duration.zero);
+    expect(rollbackEvents, hasLength(1));
+    expect(rollbackEvents.single.reverted, isFalse);
+  });
+
+  test('reloadModels rolls back and retries once on load failure', () async {
+    final provider = _LayeredSwitchModelProvider(
+      initial: const ModelBundlePaths(
+        sttModelPath: '/override/bad_stt.bin',
+        llmModelPath: '/base/llm.gguf',
+      ),
+      reverted: const ModelBundlePaths(
+        sttModelPath: '/base/good_stt.bin',
+        llmModelPath: '/base/llm.gguf',
+      ),
+    );
+    final stt = _FailingOnceStt();
+    final watchdog = RollbackWatchdog(
+      activeArtifactPath: '/override/bad_stt.bin',
+      lastKnownGoodPath: '/base/good_stt.bin',
+      rollbackAction: (String active, String backup) async {
+        provider.useReverted = true;
+      },
+    );
+    addTearDown(watchdog.dispose);
+
+    final sdk = VoiceAssistantSdk(
+      modelProvider: provider,
+      actionRegistry: InMemoryActionRegistry(),
+      sttEngine: stt,
+      rollbackWatchdog: watchdog,
+      validateModelFiles: false,
+    );
+    addTearDown(sdk.dispose);
+
+    await sdk.reloadModels();
+    expect(sdk.state, VoiceSessionState.ready);
+    expect(stt.loadedPaths, <String>[
+      '/override/bad_stt.bin',
+      '/base/good_stt.bin',
+    ]);
+  });
+
+  test('LLM runtime exceptions emit VoiceRejected and return SDK to ready',
+      () async {
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      sttEngine: _CancellableFakeStt(transcript: 'unmatched phrase'),
+      llmEngine: _ThrowingLlm(),
+      validateModelFiles: false,
+    );
+    addTearDown(sdk.dispose);
+
+    final events = <VoiceEvent>[];
+    sdk.events.listen(events.add);
+    await sdk.initialize();
+
+    await sdk.feedPcm(Int16List(8000));
+    await Future<void>.delayed(Duration.zero);
+
+    expect(sdk.state, VoiceSessionState.ready);
+    final rejected = events.whereType<VoiceRejected>().last;
+    expect(rejected.reason, VoiceRejectionReason.unrecognized);
+    expect(rejected.rawTranscript, 'unmatched phrase');
+    expect(rejected.message, contains('context overflow'));
+  });
+
+  test('SchemaGbnfCompiler protects negated char classes for JSON safety', () {
+    const compiler = SchemaGbnfCompiler();
+    final compiled = compiler.compile(
+      'regex_safe',
+      const <ActionSchema>[
+        ActionSchema(
+          name: 'set_code',
+          description: 'Set code.',
+          parametersSchema: <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'code': <String, Object?>{
+                'type': 'string',
+                'pattern': r'^[^;]+$',
+              },
+            },
+            'required': <String>['code'],
+          },
+        ),
+      ],
+    );
+
+    expect(compiled.gbnf, contains(r'[^;\"\\\x00-\x1F]+'));
   });
 }

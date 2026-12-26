@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
@@ -506,6 +507,312 @@ void main() {
       'Microphone permission is required',
     );
   });
+
+  test(
+      'WakeWordTrigger.releaseForPtt awaits in-flight stop and resume recovers',
+      () async {
+    final timeline = <String>[];
+    final wakeSource = _DelayedStopWakeSource(timeline);
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      validateModelFiles: false,
+    );
+    final controller = VoiceAssistantController(
+      sdk: sdk,
+      ownsSdk: true,
+      observeMemoryPressure: false,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    final trigger = WakeWordTrigger(
+      controller: controller,
+      engine: _NoOpWakeEngine(),
+      config: WakeWordConfig(wakePhrases: const <String>['hey app']),
+      audioSource: wakeSource,
+      maxQueuedFrames: 2,
+      enableHapticFeedback: false,
+    );
+    addTearDown(trigger.dispose);
+    await trigger.start();
+
+    // Two concurrent releaseForPtt calls must share the same in-flight stop.
+    await Future.wait(<Future<void>>[
+      trigger.releaseForPtt(),
+      trigger.releaseForPtt(),
+    ]);
+    expect(timeline, <String>['wake_stop_start', 'wake_stop_end']);
+
+    // Pause while mic released, then resume -> must reacquire stream cleanly.
+    trigger.pause();
+    trigger.resume();
+    expect(trigger.state, WakeWordTriggerState.listeningForWakeWord);
+  });
+
+  test('VoiceAssistantController.dispose is idempotent', () async {
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      validateModelFiles: false,
+    );
+    final controller = VoiceAssistantController(
+      sdk: sdk,
+      ownsSdk: true,
+      observeMemoryPressure: false,
+    );
+    await controller.initialize();
+    controller.dispose();
+    expect(() => controller.dispose(), returnsNormally);
+  });
+
+  test('PttHardwareTrigger routes cancel to abortListening and resets on error',
+      () async {
+    final audio = _StubAudioAdapter();
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      audioInputAdapter: audio,
+      validateModelFiles: false,
+    );
+    final controller = VoiceAssistantController(
+      sdk: sdk,
+      ownsSdk: true,
+      observeMemoryPressure: false,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    final trigger = PttHardwareTrigger(controller: controller);
+    addTearDown(trigger.dispose);
+
+    expect(
+      trigger.handleEvent(
+        const PttHardwareEvent(
+          source: PttTriggerSource.activeKey,
+          type: PttHardwareEventType.press,
+        ),
+      ),
+      isTrue,
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.isListening, isTrue);
+
+    expect(
+      trigger.handleEvent(
+        const PttHardwareEvent(
+          source: PttTriggerSource.activeKey,
+          type: PttHardwareEventType.cancel,
+        ),
+      ),
+      isTrue,
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(audio.abortCount, 1);
+    expect(controller.isListening, isFalse);
+    expect(trigger.isPressed, isFalse);
+  });
+
+  testWidgets('GlanceAndTapDraftSheet checks container JSON type & keeps edits',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GlanceAndTapDraftSheet(
+            strings: const VoiceAssistantStrings.turkish(),
+            draft: const VoiceActionDraft(
+              tool: 'update_tags',
+              args: <String, Object?>{
+                'tags': <Object?>['a'],
+              },
+              rawTranscript: 'etiket',
+              latency: Duration.zero,
+            ),
+            onConfirm: (_) {},
+            onCancel: () {},
+          ),
+        ),
+      ),
+    );
+
+    await tester.enterText(find.byType(TextFormField), '123');
+    await tester.tap(find.text('Onayla'));
+    await tester.pump();
+    expect(find.text('Geçerli bir JSON dizisi girin'), findsOneWidget);
+
+    // Equal-content rebuild must preserve in-progress text edits.
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GlanceAndTapDraftSheet(
+            strings: const VoiceAssistantStrings.turkish(),
+            draft: const VoiceActionDraft(
+              tool: 'update_tags',
+              args: <String, Object?>{
+                'tags': <Object?>['a'],
+              },
+              rawTranscript: 'etiket',
+              latency: Duration(milliseconds: 5),
+            ),
+            onConfirm: (_) {},
+            onCancel: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('123'), findsOneWidget);
+  });
+
+  testWidgets('PushToTalkButton supports null onQuickEdit and semantic onTap',
+      (WidgetTester tester) async {
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      audioInputAdapter: _StubAudioAdapter(),
+      validateModelFiles: false,
+    );
+    final controller = VoiceAssistantController(
+      sdk: sdk,
+      ownsSdk: true,
+      observeMemoryPressure: false,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: <Widget>[
+              PushToTalkButton(controller: controller),
+              VoiceRejectedRetryBar.fromEvent(
+                event: const VoiceRejected(
+                  reason: VoiceRejectionReason.unrecognized,
+                  rawTranscript: 'foo',
+                ),
+                onRetry: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    // Quick Edit button omitted when onQuickEdit is null.
+    expect(find.text('Quick Edit'), findsNothing);
+    expect(find.text('Retry'), findsOneWidget);
+
+    // Double-tap / semantic onTap toggles listening for screen-reader users.
+    final handle = tester.ensureSemantics();
+    final node = tester.getSemantics(find.byType(PushToTalkButton));
+    expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    handle.dispose();
+  });
+
+  test('SqlCipherTelemetryStore drains in-flight ops on close and redacts args',
+      () async {
+    final db = _SlowFakeEncryptedDb();
+    final store = SqlCipherTelemetryStore(
+      database: db,
+      keyProvider: _StaticKeyProvider(),
+      databasePath: '/virtual/telemetry.db',
+      piiRedactor: _SimplePiiRedactor(),
+    );
+
+    final writeFuture = store.recordDelta(
+      CorrectionDelta(
+        id: 'd1',
+        module: 'orders',
+        redactedTranscript: 'secret',
+        predictedAction: const <String, Object?>{
+          'args': <String, Object?>{'note': 'call secret'},
+        },
+        actualAction: const <String, Object?>{
+          'args': <String, Object?>{'note': 'ok'},
+        },
+        deltaType: 'EDITED',
+        recordedAt: DateTime.utc(2026, 1, 1),
+      ),
+    );
+    // Allow open to finish and insert to start.
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    final closeFuture = store.close();
+    await Future.wait(<Future<void>>[writeFuture, closeFuture]);
+
+    expect(db.closedAfterExecute, isTrue);
+    expect(db.lastExecuteArgs.join('|'), isNot(contains('secret')));
+    expect(db.lastExecuteArgs.join('|'), contains('[REDACTED]'));
+  });
+}
+
+class _StaticKeyProvider implements TelemetryKeyProvider {
+  @override
+  Future<String> getOrCreateKey() async => 'test-key';
+}
+
+class _SimplePiiRedactor implements PiiRedactor {
+  @override
+  String redact(String transcript) =>
+      transcript.replaceAll('secret', '[REDACTED]');
+}
+
+class _SlowFakeEncryptedDb implements EncryptedTelemetryDatabase {
+  bool closed = false;
+  bool closedAfterExecute = false;
+  bool executing = false;
+  List<Object?> lastExecuteArgs = const <Object?>[];
+
+  @override
+  Future<void> open({
+    required String databasePath,
+    required String encryptionKey,
+  }) async {}
+
+  @override
+  Future<void> execute(
+    String sql, [
+    List<Object?> arguments = const <Object?>[],
+  ]) async {
+    if (sql.contains('INSERT')) {
+      executing = true;
+      lastExecuteArgs = arguments;
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      executing = false;
+    }
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> query(
+    String sql, [
+    List<Object?> arguments = const <Object?>[],
+  ]) async =>
+      const <Map<String, Object?>>[];
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    closedAfterExecute = !executing;
+  }
 }
 
 class _TimelineAudioBackend implements AudioInputBackend {

@@ -60,6 +60,7 @@ class _FakeController extends VoiceAssistantController {
   final Object? stopError;
   int startCalls = 0;
   int stopCalls = 0;
+  int abortCalls = 0;
 
   @override
   Future<void> startPtt() async {
@@ -77,6 +78,12 @@ class _FakeController extends VoiceAssistantController {
       throw stopError!;
     }
     return super.stopPtt();
+  }
+
+  @override
+  Future<void> abortListening({String? message}) async {
+    abortCalls++;
+    return super.abortListening(message: message);
   }
 }
 
@@ -240,7 +247,8 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       expect(controller.startCalls, equals(2));
-      expect(controller.stopCalls, equals(2));
+      expect(controller.stopCalls, equals(1));
+      expect(controller.abortCalls, equals(1));
       expect(trigger.isPressed, isFalse);
 
       await trigger.dispose();

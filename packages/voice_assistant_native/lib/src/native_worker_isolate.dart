@@ -882,10 +882,13 @@ class NativeWorkerIsolate {
     await _send(UnloadVadRequest(id: _allocateId()));
   }
 
-  /// Signals cooperative cancellation to all currently active native inference
+  /// Signals cooperative cancellation to currently active native inference
   /// calls using isolated per-request abort flags.
   ///
   /// Safe to call even while the worker isolate is blocked inside C code.
+  /// Never sets the permanent worker-shutdown flag ([_abortFlag]), so
+  /// subsequent requests (for example, VAD/STT after an idle LLM unload or
+  /// screen switch) continue to run cleanly.
   void requestAbort({int? requestId}) {
     if (requestId != null) {
       final flag = _requestAbortFlags[requestId];
@@ -894,14 +897,8 @@ class NativeWorkerIsolate {
       }
       return;
     }
-    if (!_abortFlagFreed) {
-      _abortFlag.value = 1;
-    }
     for (final flag in _requestAbortFlags.values) {
       flag.value = 1;
-    }
-    if (!_workerExited && !_isDisposed) {
-      _sendPort?.send(CancelLlmRequest(id: _allocateId()));
     }
   }
 
@@ -1138,6 +1135,9 @@ class NativeWorkerIsolate {
         message: 'Native worker isolate exited before completing request.',
       ),
     );
+    if (_isDisposed) {
+      _freeNativeFlagsIfExited();
+    }
     if (!_exitedCompleter.isCompleted) {
       _exitedCompleter.complete();
     }
@@ -1153,13 +1153,13 @@ class NativeWorkerIsolate {
     }
   }
 
-  Future<void> _cleanupPortsAndFlag() async {
-    await _receiveSub.cancel();
-    await _exitSub.cancel();
-    await _errorSub.cancel();
-    _receivePort.close();
-    _exitPort.close();
-    _errorPort.close();
+  /// Frees remaining C-heap abort flags only after the worker isolate has
+  /// exited so an uninterruptible C FFI call (e.g., Metal `llama_decode` or
+  /// `whisper_vad_segments_from_samples`) cannot dereference freed memory.
+  void _freeNativeFlagsIfExited() {
+    if (!_workerExited) {
+      return;
+    }
     final remaining = _requestAbortFlags.values.toList(growable: false);
     _requestAbortFlags.clear();
     for (final flag in remaining) {
@@ -1169,6 +1169,16 @@ class NativeWorkerIsolate {
       _abortFlagFreed = true;
       calloc.free(_abortFlag);
     }
+  }
+
+  Future<void> _cleanupPortsAndFlag() async {
+    await _receiveSub.cancel();
+    await _exitSub.cancel();
+    await _errorSub.cancel();
+    _receivePort.close();
+    _exitPort.close();
+    _errorPort.close();
+    _freeNativeFlagsIfExited();
   }
 }
 
@@ -1404,7 +1414,9 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
           vadDriver?.unload();
           init.replyPort.send(WorkerAckResponse(id: rawMessage.id));
         case CancelLlmRequest():
-          abortFlag.value = 1;
+          // No-op: per-request abort flags cancel active requests without
+          // poisoning the permanent worker-shutdown flag.
+          break;
         case DisposeWorkerRequest():
           llmDriver?.dispose();
           sttDriver?.dispose();

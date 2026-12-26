@@ -16,13 +16,16 @@ dependencies:
     path: ../../packages/voice_assistant_flutter
   voice_assistant_native:
     path: ../../packages/voice_assistant_native
+  voice_assistant_sqlcipher:
+    path: ../../packages/voice_assistant_sqlcipher
 
 # Required because examples/airline_crew_demo lives outside the root Pub
-# workspace, while voice_assistant_flutter declares a workspace-resolved
-# constraint on voice_assistant_core.
+# workspace, while sibling packages declare workspace-resolved constraints.
 dependency_overrides:
   voice_assistant_core:
     path: ../../packages/voice_assistant_core
+  voice_assistant_flutter:
+    path: ../../packages/voice_assistant_flutter
 
 dev_dependencies:
   flutter_lints: ^5.0.0

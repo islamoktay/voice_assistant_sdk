@@ -98,6 +98,50 @@ class VoiceAssistantController extends ChangeNotifier
   /// Stops push-to-talk capture.
   Future<void> stopPtt() => sdk.stopPtt();
 
+  /// Updates the active screen context on the underlying SDK.
+  void setActiveContext(ScreenContext context) => sdk.setActiveContext(context);
+
+  /// Aborts an active PTT listening session on the underlying SDK.
+  Future<void> abortListening({String? message}) =>
+      sdk.abortListening(message: message);
+
+  /// Resolves a [VoiceLowConfidence] event with the user's selected candidate.
+  Future<void> resolveLowConfidence(
+    VoiceLowConfidence event,
+    EntityCandidate selected,
+  ) =>
+      sdk.resolveLowConfidence(event, selected);
+
+  /// Records a PII-redacted correction delta on the underlying SDK.
+  Future<void> recordConfirmedDelta({
+    required String module,
+    required String rawTranscript,
+    required Map<String, Object?> predictedAction,
+    required Map<String, Object?> actualAction,
+    required String deltaType,
+    String? id,
+    DateTime? recordedAt,
+  }) =>
+      sdk.recordConfirmedDelta(
+        module: module,
+        rawTranscript: rawTranscript,
+        predictedAction: predictedAction,
+        actualAction: actualAction,
+        deltaType: deltaType,
+        id: id,
+        recordedAt: recordedAt,
+      );
+
+  /// Reloads models from the configured `ModelProvider`.
+  Future<void> reloadModels() => sdk.reloadModels();
+
+  /// Refreshes the active entity catalog for fast-loop normalization.
+  bool refreshCatalog(List<CatalogEntry> entries) =>
+      sdk.refreshCatalog(entries);
+
+  /// Enables or disables the remote kill-switch flag.
+  void setKillSwitch(bool enabled) => sdk.setKillSwitch(enabled);
+
   void _handleEvent(VoiceEvent event) {
     if (_disposed) {
       return;
@@ -122,7 +166,9 @@ class VoiceAssistantController extends ChangeNotifier
       message: 'OS memory pressure received; unloading idle LLM weights',
     );
     unawaited(
-      sdk.handleMemoryPressure().catchError((Object _, StackTrace __) {}),
+      sdk.handleMemoryPressure().catchError((Object error, StackTrace stack) {
+        onError?.call(error, stack);
+      }),
     );
   }
 
@@ -146,22 +192,31 @@ class VoiceAssistantController extends ChangeNotifier
       unawaited(
         sdk
             .abortListening(
-              message: 'Capture aborted because app moved to background.',
-            )
-            .catchError((Object _, StackTrace __) {}),
+          message: 'Capture aborted because app moved to background.',
+        )
+            .catchError((Object error, StackTrace stack) {
+          onError?.call(error, stack);
+        }),
       );
     }
   }
 
   @override
   void dispose() {
+    if (_disposed) {
+      return;
+    }
     _disposed = true;
     if (_shouldObserveBinding) {
       WidgetsBinding.instance.removeObserver(this);
     }
-    unawaited(_subscription?.cancel());
+    unawaited(
+      _subscription?.cancel().catchError((Object _, StackTrace __) {}),
+    );
     if (ownsSdk) {
-      unawaited(sdk.dispose());
+      unawaited(
+        sdk.dispose().catchError((Object _, StackTrace __) {}),
+      );
     }
     super.dispose();
   }

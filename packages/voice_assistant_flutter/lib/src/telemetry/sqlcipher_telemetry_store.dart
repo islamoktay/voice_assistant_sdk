@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:voice_assistant_core/voice_assistant_core.dart';
@@ -98,6 +99,44 @@ class SqlCipherTelemetryStore implements TelemetryStore {
   Future<void>? _openFuture;
   bool _isOpen = false;
   bool _isClosed = false;
+  int _inFlightOps = 0;
+  Completer<void>? _drainCompleter;
+
+  Future<T> _runDbOp<T>(Future<T> Function() action) async {
+    await _ensureOpen();
+    if (_isClosed) {
+      throw StateError('SqlCipherTelemetryStore has been closed.');
+    }
+    _inFlightOps++;
+    try {
+      return await action();
+    } finally {
+      _inFlightOps--;
+      if (_inFlightOps == 0) {
+        final drain = _drainCompleter;
+        _drainCompleter = null;
+        if (drain != null && !drain.isCompleted) {
+          drain.complete();
+        }
+      }
+    }
+  }
+
+  Object? _redactValue(Object? value) {
+    if (value is String) {
+      return piiRedactor.redact(value);
+    }
+    if (value is Map<Object?, Object?>) {
+      return <String, Object?>{
+        for (final entry in value.entries)
+          '${entry.key}': _redactValue(entry.value),
+      };
+    }
+    if (value is List<Object?>) {
+      return value.map(_redactValue).toList(growable: false);
+    }
+    return value;
+  }
 
   /// Opens the encrypted database, ensures schema/index creation, and purges
   /// any expired rows left from prior sessions.
@@ -116,15 +155,14 @@ class SqlCipherTelemetryStore implements TelemetryStore {
       );
     }
 
-    await _ensureOpen();
+    await _runDbOp(() async {
+      final redactedTranscript = piiRedactor.redact(delta.redactedTranscript);
+      final predictedJson = jsonEncode(_redactValue(delta.predictedAction));
+      final actualJson = jsonEncode(_redactValue(delta.actualAction));
+      final recordedAtMs = delta.recordedAt.toUtc().millisecondsSinceEpoch;
 
-    final redactedTranscript = piiRedactor.redact(delta.redactedTranscript);
-    final predictedJson = jsonEncode(delta.predictedAction);
-    final actualJson = jsonEncode(delta.actualAction);
-    final recordedAtMs = delta.recordedAt.toUtc().millisecondsSinceEpoch;
-
-    await database.execute(
-      '''
+      await database.execute(
+        '''
 INSERT OR REPLACE INTO $tableName (
   id,
   module,
@@ -135,25 +173,26 @@ INSERT OR REPLACE INTO $tableName (
   recorded_at_ms
 ) VALUES (?, ?, ?, ?, ?, ?, ?)
 ''',
-      <Object?>[
-        delta.id,
-        delta.module,
-        redactedTranscript,
-        predictedJson,
-        actualJson,
-        delta.deltaType,
-        recordedAtMs,
-      ],
-    );
+        <Object?>[
+          delta.id,
+          delta.module,
+          redactedTranscript,
+          predictedJson,
+          actualJson,
+          delta.deltaType,
+          recordedAtMs,
+        ],
+      );
+    });
   }
 
   @override
   Future<List<CorrectionDelta>> pendingDeltas() async {
-    await _ensureOpen();
-    await _purgeExpiredInternal();
+    return _runDbOp(() async {
+      await _purgeExpiredInternal();
 
-    final rows = await database.query(
-      '''
+      final rows = await database.query(
+        '''
 SELECT
   id,
   module,
@@ -165,10 +204,11 @@ SELECT
 FROM $tableName
 ORDER BY recorded_at_ms ASC, id ASC
 ''',
-    );
+      );
 
-    final deltas = rows.map(_rowToDelta).toList(growable: false);
-    return List<CorrectionDelta>.unmodifiable(deltas);
+      final deltas = rows.map(_rowToDelta).toList(growable: false);
+      return List<CorrectionDelta>.unmodifiable(deltas);
+    });
   }
 
   @override
@@ -176,8 +216,6 @@ ORDER BY recorded_at_ms ASC, id ASC
     if (deltaIds.isEmpty) {
       return;
     }
-
-    await _ensureOpen();
 
     final uniqueIds = deltaIds
         .where((String id) => id.isNotEmpty)
@@ -187,26 +225,28 @@ ORDER BY recorded_at_ms ASC, id ASC
       return;
     }
 
-    for (var start = 0; start < uniqueIds.length; start += _deleteChunkSize) {
-      final end = (start + _deleteChunkSize < uniqueIds.length)
-          ? start + _deleteChunkSize
-          : uniqueIds.length;
-      final chunk = uniqueIds.sublist(start, end);
-      final placeholders = List<String>.filled(chunk.length, '?').join(', ');
-      await database.execute(
-        'DELETE FROM $tableName WHERE id IN ($placeholders)',
-        chunk.cast<Object?>(),
-      );
-    }
+    await _runDbOp(() async {
+      for (var start = 0; start < uniqueIds.length; start += _deleteChunkSize) {
+        final end = (start + _deleteChunkSize < uniqueIds.length)
+            ? start + _deleteChunkSize
+            : uniqueIds.length;
+        final chunk = uniqueIds.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+        await database.execute(
+          'DELETE FROM $tableName WHERE id IN ($placeholders)',
+          chunk.cast<Object?>(),
+        );
+      }
+    });
   }
 
   @override
   Future<void> purgeExpired() async {
-    await _ensureOpen();
-    await _purgeExpiredInternal();
+    await _runDbOp(_purgeExpiredInternal);
   }
 
-  /// Closes the underlying encrypted database connection if open.
+  /// Closes the underlying encrypted database connection after draining any
+  /// in-flight operations.
   Future<void> close() async {
     if (_isClosed) {
       return;
@@ -220,6 +260,10 @@ ORDER BY recorded_at_ms ASC, id ASC
       } catch (_) {
         // Opening already failed; nothing to close.
       }
+    }
+    if (_inFlightOps > 0) {
+      final drain = _drainCompleter ??= Completer<void>();
+      await drain.future;
     }
     if (_isOpen) {
       _isOpen = false;
@@ -243,6 +287,9 @@ ORDER BY recorded_at_ms ASC, id ASC
   Future<void> _openAndMigrate() async {
     try {
       final key = await keyProvider.getOrCreateKey();
+      if (_isClosed) {
+        throw StateError('SqlCipherTelemetryStore has been closed.');
+      }
       if (key.trim().isEmpty) {
         throw StateError(
           'TelemetryKeyProvider returned an empty encryption key.',

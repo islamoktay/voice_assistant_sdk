@@ -85,7 +85,6 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
   /// Optional structured diagnostic logger.
   final VoiceLogger? logger;
 
-  Stream<List<AudioInputRoute>>? _routeChanges;
   Stream<AudioInterruptionEvent>? _interruptions;
 
   /// Queries current OS microphone permission status without prompting.
@@ -203,7 +202,7 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
 
   @override
   Stream<List<AudioInputRoute>> get routeChanges =>
-      _routeChanges ??= sharedRouteChanges(_routeChannel);
+      sharedRouteChanges(_routeChannel);
 
   @override
   Stream<AudioInterruptionEvent> get interruptions =>
@@ -220,7 +219,6 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
 
   @override
   Future<void> dispose() async {
-    _routeChanges = null;
     _interruptions = null;
   }
 

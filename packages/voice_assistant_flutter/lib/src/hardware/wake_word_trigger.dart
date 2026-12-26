@@ -80,6 +80,7 @@ class WakeWordTrigger extends ChangeNotifier {
     this.processTrailingTranscriptImmediately = true,
     this.minTrailingWordsForImmediateDispatch = 2,
     this.releaseMicOnPtt = true,
+    this.maxQueuedFrames = defaultMaxQueuedFrames,
     this.preferredRouteOrder = AudioCaptureConfig.defaultRoutePriority,
     this.onRouteChanged,
     this.onWakeWordDetected,
@@ -91,9 +92,13 @@ class WakeWordTrigger extends ChangeNotifier {
         assert(
           minTrailingWordsForImmediateDispatch > 0,
           'minTrailingWordsForImmediateDispatch must be positive',
-        ) {
+        ),
+        assert(maxQueuedFrames > 0, 'maxQueuedFrames must be positive') {
     controller.addListener(_onControllerChanged);
   }
+
+  /// Default cap on queued wake-word audio frames before dropping oldest.
+  static const int defaultMaxQueuedFrames = 32;
 
   /// Controller bridged to the host's [VoiceAssistantSdk].
   final VoiceAssistantController controller;
@@ -120,6 +125,10 @@ class WakeWordTrigger extends ChangeNotifier {
   /// manual PTT begins and restarts it cleanly once the SDK returns to
   /// `ready`, preventing dual-mic hardware contention on Android/iOS.
   final bool releaseMicOnPtt;
+
+  /// Maximum number of buffered PCM frames awaiting inference before the oldest
+  /// frame is dropped to prevent unbounded memory growth under thermal load.
+  final int maxQueuedFrames;
 
   /// Optional structured diagnostic logger.
   final VoiceLogger? logger;
@@ -152,8 +161,11 @@ class WakeWordTrigger extends ChangeNotifier {
   WakeWordDetection? _lastDetection;
   AudioInputRoute _currentRoute = AudioInputRoute.builtInMic;
   bool _running = false;
+  bool _isStarting = false;
   bool _manuallyPaused = false;
   bool _micReleasedForPtt = false;
+  Future<void>? _releaseInFlight;
+  int _micEpoch = 0;
   bool _pumping = false;
   bool _disposed = false;
 
@@ -190,58 +202,68 @@ class WakeWordTrigger extends ChangeNotifier {
 
   /// Loads [engine] (if needed) and starts listening for wake phrases.
   Future<void> start() async {
-    if (_disposed || _running) {
+    if (_disposed || _running || _isStarting) {
       return;
     }
-    if (!engine.isLoaded) {
-      await engine.load(config);
-    }
-    if (_disposed) {
-      return;
-    }
-
-    _running = true;
-    _manuallyPaused = false;
-    _resetCaptureBuffer();
-
-    final source = audioSource;
-    if (source is RoutableWakeWordAudioStreamSource) {
-      await _resolveAndSelectBestRoute(source);
-      if (_disposed || !_running) {
+    _isStarting = true;
+    final startEpoch = ++_micEpoch;
+    try {
+      if (!engine.isLoaded) {
+        await engine.load(config);
+      }
+      if (_disposed || startEpoch != _micEpoch) {
         return;
       }
-      final routeStream = source.routeChanges;
-      if (routeStream != null) {
-        _routeSub = routeStream.listen(
-          (List<AudioInputRoute> routes) =>
-              unawaited(_applyRouteUpdate(source, routes)),
-          onError: _reportError,
-        );
+
+      _running = true;
+      _manuallyPaused = false;
+      _micReleasedForPtt = false;
+      _resetCaptureBuffer();
+
+      final source = audioSource;
+      if (source is RoutableWakeWordAudioStreamSource) {
+        await _resolveAndSelectBestRoute(source);
+        if (_disposed || !_running || startEpoch != _micEpoch) {
+          return;
+        }
+        final routeStream = source.routeChanges;
+        if (routeStream != null) {
+          _routeSub = routeStream.listen(
+            (List<AudioInputRoute> routes) =>
+                unawaited(_applyRouteUpdate(source, routes)),
+            onError: _reportError,
+          );
+        }
       }
-    }
 
-    final stream = audioSource.startFrameStream(
-      sampleRateHz: config.sampleRateHz,
-    );
-    _frameSub = stream.listen(
-      _enqueueFrame,
-      onError: _reportError,
-    );
+      final stream = audioSource.startFrameStream(
+        sampleRateHz: config.sampleRateHz,
+      );
+      _frameSub = stream.listen(
+        _enqueueFrame,
+        onError: _reportError,
+      );
 
-    if (controller.state == VoiceSessionState.ready) {
-      _setState(WakeWordTriggerState.listeningForWakeWord);
-    } else {
-      _setState(WakeWordTriggerState.paused);
+      if (controller.state == VoiceSessionState.ready) {
+        _setState(WakeWordTriggerState.listeningForWakeWord);
+      } else {
+        _setState(WakeWordTriggerState.paused);
+      }
+    } finally {
+      _isStarting = false;
     }
   }
 
   /// Stops wake-word listening and stops the underlying audio stream.
   Future<void> stop() async {
-    if (!_running) {
+    _micEpoch++;
+    if (!_running && !_isStarting) {
       return;
     }
     _running = false;
     _manuallyPaused = false;
+    _micReleasedForPtt = false;
+    _releaseInFlight = null;
     _frameQueue.clear();
     _resetCaptureBuffer();
     engine.reset();
@@ -277,11 +299,20 @@ class WakeWordTrigger extends ChangeNotifier {
   /// Pass `wakeTrigger.releaseForPtt` as
   /// `PlatformAudioInputAdapter.beforeCaptureStart` to guarantee serialized
   /// microphone handoff with zero contention.
-  Future<void> releaseForPtt() async {
-    if (_disposed || !_running || _micReleasedForPtt) {
-      return;
+  Future<void> releaseForPtt() {
+    if (_disposed || !_running) {
+      return Future<void>.value();
     }
+    final inFlight = _releaseInFlight;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    if (_micReleasedForPtt) {
+      return Future<void>.value();
+    }
+
     _micReleasedForPtt = true;
+    final epoch = ++_micEpoch;
     _frameQueue.clear();
     _resetCaptureBuffer();
     engine.reset();
@@ -289,14 +320,32 @@ class WakeWordTrigger extends ChangeNotifier {
 
     final sub = _frameSub;
     _frameSub = null;
-    await sub?.cancel();
-    await audioSource.stopFrameStream();
-    emitVoiceLog(
-      logger,
-      level: VoiceLogLevel.debug,
-      component: 'WakeWordTrigger',
-      message: 'Released wake-word mic stream before PTT capture',
-    );
+    final releaseFuture = _performRelease(epoch, sub);
+    _releaseInFlight = releaseFuture;
+    return releaseFuture;
+  }
+
+  Future<void> _performRelease(
+    int epoch,
+    StreamSubscription<Int16List>? sub,
+  ) async {
+    try {
+      await sub?.cancel();
+      if (_disposed || epoch != _micEpoch) {
+        return;
+      }
+      await audioSource.stopFrameStream();
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.debug,
+        component: 'WakeWordTrigger',
+        message: 'Released wake-word mic stream before PTT capture',
+      );
+    } finally {
+      if (epoch == _micEpoch) {
+        _releaseInFlight = null;
+      }
+    }
   }
 
   /// Resumes wake-word scanning after a prior [pause].
@@ -307,8 +356,31 @@ class WakeWordTrigger extends ChangeNotifier {
     _manuallyPaused = false;
     if (controller.state == VoiceSessionState.ready) {
       engine.reset();
+      _reacquireFrameStreamIfReleased();
       _setState(WakeWordTriggerState.listeningForWakeWord);
     }
+  }
+
+  void _reacquireFrameStreamIfReleased() {
+    if (!_micReleasedForPtt || _disposed || !_running) {
+      return;
+    }
+    _micReleasedForPtt = false;
+    _releaseInFlight = null;
+    _micEpoch++;
+    final stream = audioSource.startFrameStream(
+      sampleRateHz: config.sampleRateHz,
+    );
+    _frameSub = stream.listen(
+      _enqueueFrame,
+      onError: _reportError,
+    );
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.debug,
+      component: 'WakeWordTrigger',
+      message: 'Reacquired wake-word mic stream after PTT',
+    );
   }
 
   @override
@@ -358,22 +430,7 @@ class WakeWordTrigger extends ChangeNotifier {
     if (sdkState == VoiceSessionState.ready &&
         _state == WakeWordTriggerState.paused) {
       engine.reset();
-      if (_micReleasedForPtt) {
-        _micReleasedForPtt = false;
-        final stream = audioSource.startFrameStream(
-          sampleRateHz: config.sampleRateHz,
-        );
-        _frameSub = stream.listen(
-          _enqueueFrame,
-          onError: _reportError,
-        );
-        emitVoiceLog(
-          logger,
-          level: VoiceLogLevel.debug,
-          component: 'WakeWordTrigger',
-          message: 'Reacquired wake-word mic stream after PTT',
-        );
-      }
+      _reacquireFrameStreamIfReleased();
       _setState(WakeWordTriggerState.listeningForWakeWord);
     }
   }
@@ -385,6 +442,16 @@ class WakeWordTrigger extends ChangeNotifier {
     if (_state == WakeWordTriggerState.paused ||
         _state == WakeWordTriggerState.stopped) {
       return;
+    }
+    if (_frameQueue.length >= maxQueuedFrames) {
+      _frameQueue.removeFirst();
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.warning,
+        component: 'WakeWordTrigger',
+        message: 'Dropped oldest queued wake-word audio frame',
+        fields: <String, Object?>{'maxQueuedFrames': maxQueuedFrames},
+      );
     }
     _frameQueue.addLast(frame);
     if (!_pumping) {
@@ -501,6 +568,10 @@ class WakeWordTrigger extends ChangeNotifier {
     final utterance = Int16List.fromList(_captureBuffer);
     _resetCaptureBuffer();
     _frameQueue.clear();
+    if (controller.state != VoiceSessionState.ready) {
+      _setState(WakeWordTriggerState.paused);
+      return;
+    }
     _setState(WakeWordTriggerState.paused);
 
     try {

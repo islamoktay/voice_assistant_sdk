@@ -41,9 +41,9 @@ class MethodChannelWakeWordAudioSource
   final VoiceLogger? logger;
 
   int _currentSampleRateHz = 16000;
-  Stream<List<AudioInputRoute>>? _routeChanges;
   StreamController<Int16List>? _frameController;
   StreamSubscription<Object?>? _frameSub;
+  int _streamGeneration = 0;
 
   @override
   int get currentSampleRateHz => _currentSampleRateHz;
@@ -51,57 +51,81 @@ class MethodChannelWakeWordAudioSource
   @override
   Stream<Int16List> startFrameStream({int sampleRateHz = 16000}) {
     _currentSampleRateHz = sampleRateHz;
-    unawaited(_cancelFrameSubscription());
+    final generation = ++_streamGeneration;
+    final previousSub = _frameSub;
+    _frameSub = null;
+    final previousController = _frameController;
+    _frameController = null;
+    final cleanupFuture = _cancelResources(previousSub, previousController);
 
     var invokeStarted = false;
     late final StreamController<Int16List> controller;
     controller = StreamController<Int16List>.broadcast(
       onListen: () {
-        if (invokeStarted || controller.isClosed) {
+        if (invokeStarted ||
+            controller.isClosed ||
+            generation != _streamGeneration) {
           return;
         }
         invokeStarted = true;
 
-        // Subscribe to the native EventChannel before invoking startFrameStream
-        // so initial frames are never dropped and MethodChannel errors
-        // propagate directly to stream listeners (e.g., WakeWordTrigger.onError).
-        _frameSub = _frameChannel.receiveBroadcastStream().listen(
-          (Object? raw) {
-            if (raw is Uint8List && raw.isNotEmpty && !controller.isClosed) {
-              controller.add(
-                MethodChannelAudioInputBackend.decodeLittleEndianPcm16(raw),
-              );
-            }
-          },
-          onError: (Object error, StackTrace stackTrace) {
-            if (!controller.isClosed) {
-              controller.addError(error, stackTrace);
-            }
-          },
-        );
-
         unawaited(
-          _methodChannel.invokeMethod<int>(
-            'startFrameStream',
-            <String, Object?>{'sampleRateHz': sampleRateHz},
-          ).then((int? actualRate) {
-            if (actualRate != null && actualRate > 0) {
-              _currentSampleRateHz = actualRate;
+          cleanupFuture.then((_) {
+            if (controller.isClosed || generation != _streamGeneration) {
+              return;
             }
-          }).catchError((Object error, StackTrace stackTrace) {
-            emitVoiceLog(
-              logger,
-              level: VoiceLogLevel.error,
-              component: 'MethodChannelWakeWordAudioSource',
-              message: 'Failed to start native wake-word frame stream',
-              error: error,
-              stackTrace: stackTrace,
+            // Subscribe to the native EventChannel before invoking
+            // startFrameStream so initial frames are never dropped and
+            // MethodChannel errors propagate directly to stream listeners.
+            _frameSub = _frameChannel.receiveBroadcastStream().listen(
+              (Object? raw) {
+                if (raw is Uint8List &&
+                    raw.isNotEmpty &&
+                    !controller.isClosed &&
+                    generation == _streamGeneration) {
+                  controller.add(
+                    MethodChannelAudioInputBackend.decodeLittleEndianPcm16(raw),
+                  );
+                }
+              },
+              onError: (Object error, StackTrace stackTrace) {
+                if (!controller.isClosed && generation == _streamGeneration) {
+                  controller.addError(error, stackTrace);
+                }
+              },
             );
-            if (!controller.isClosed) {
-              controller.addError(error, stackTrace);
-            }
+
+            unawaited(
+              _methodChannel.invokeMethod<int>(
+                'startFrameStream',
+                <String, Object?>{'sampleRateHz': sampleRateHz},
+              ).then((int? actualRate) {
+                if (actualRate != null &&
+                    actualRate > 0 &&
+                    generation == _streamGeneration) {
+                  _currentSampleRateHz = actualRate;
+                }
+              }).catchError((Object error, StackTrace stackTrace) {
+                emitVoiceLog(
+                  logger,
+                  level: VoiceLogLevel.error,
+                  component: 'MethodChannelWakeWordAudioSource',
+                  message: 'Failed to start native wake-word frame stream',
+                  error: error,
+                  stackTrace: stackTrace,
+                );
+                if (!controller.isClosed && generation == _streamGeneration) {
+                  controller.addError(error, stackTrace);
+                }
+              }),
+            );
           }),
         );
+      },
+      onCancel: () {
+        if (generation == _streamGeneration) {
+          unawaited(stopFrameStream());
+        }
       },
     );
     _frameController = controller;
@@ -111,7 +135,10 @@ class MethodChannelWakeWordAudioSource
 
   @override
   Future<void> stopFrameStream() async {
-    await _cancelFrameSubscription();
+    _streamGeneration++;
+    await _cancelResources(_frameSub, _frameController);
+    _frameSub = null;
+    _frameController = null;
     try {
       await _methodChannel.invokeMethod<void>('stopFrameStream');
     } catch (error, stackTrace) {
@@ -126,11 +153,10 @@ class MethodChannelWakeWordAudioSource
     }
   }
 
-  Future<void> _cancelFrameSubscription() async {
-    final sub = _frameSub;
-    _frameSub = null;
-    final controller = _frameController;
-    _frameController = null;
+  static Future<void> _cancelResources(
+    StreamSubscription<Object?>? sub,
+    StreamController<Int16List>? controller,
+  ) async {
     await sub?.cancel();
     if (controller != null && !controller.isClosed) {
       await controller.close();
@@ -156,12 +182,11 @@ class MethodChannelWakeWordAudioSource
   }
 
   @override
-  Stream<List<AudioInputRoute>> get routeChanges => _routeChanges ??=
+  Stream<List<AudioInputRoute>> get routeChanges =>
       MethodChannelAudioInputBackend.sharedRouteChanges(_routeChannel);
 
   @override
   Future<void> dispose() async {
     await stopFrameStream();
-    _routeChanges = null;
   }
 }

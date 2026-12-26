@@ -42,6 +42,13 @@ class VoiceAssistantStrings {
     required this.rejectedFallback,
     required this.quickEditHint,
     required this.retryHint,
+    this.draftSemanticLabelPrefix = 'Voice action draft confirmation for',
+    this.predictedActionSemanticPrefix = 'Predicted action',
+    this.transcriptSemanticPrefix = 'Transcript',
+    this.invalidJsonListError = 'Enter a valid JSON array',
+    this.invalidJsonObjectError = 'Enter a valid JSON object',
+    this.disambiguationSemanticPrefix = 'Disambiguation needed for',
+    this.confidenceSemanticFormat = '{label}, {percent} percent confidence',
   });
 
   /// Default English copy.
@@ -76,7 +83,14 @@ class VoiceAssistantStrings {
         rejectedPermissionDenied = 'Microphone permission is required',
         rejectedFallback = 'Voice command not recognized',
         quickEditHint = 'Edit this command manually',
-        retryHint = 'Record voice command again';
+        retryHint = 'Record voice command again',
+        draftSemanticLabelPrefix = 'Voice action draft confirmation for',
+        predictedActionSemanticPrefix = 'Predicted action',
+        transcriptSemanticPrefix = 'Transcript',
+        invalidJsonListError = 'Enter a valid JSON array',
+        invalidJsonObjectError = 'Enter a valid JSON object',
+        disambiguationSemanticPrefix = 'Disambiguation needed for',
+        confidenceSemanticFormat = '{label}, {percent} percent confidence';
 
   /// Built-in Turkish copy.
   const VoiceAssistantStrings.turkish()
@@ -110,7 +124,14 @@ class VoiceAssistantStrings {
         rejectedPermissionDenied = 'Mikrofon izni gerekli',
         rejectedFallback = 'Sesli komut algılanamadı',
         quickEditHint = 'Komutu elle düzenle',
-        retryHint = 'Sesli komutu yeniden kaydet';
+        retryHint = 'Sesli komutu yeniden kaydet',
+        draftSemanticLabelPrefix = 'Sesli işlem taslağı onayı:',
+        predictedActionSemanticPrefix = 'Öngörülen işlem',
+        transcriptSemanticPrefix = 'Metin',
+        invalidJsonListError = 'Geçerli bir JSON dizisi girin',
+        invalidJsonObjectError = 'Geçerli bir JSON nesnesi girin',
+        disambiguationSemanticPrefix = 'Seçim gerekli:',
+        confidenceSemanticFormat = '{label}, yüzde {percent} güven';
 
   /// Default semantic label for `PushToTalkButton`.
   final String pttSemanticLabel;
@@ -204,6 +225,125 @@ class VoiceAssistantStrings {
 
   /// Semantic hint for retry button.
   final String retryHint;
+
+  /// Semantic label prefix for `GlanceAndTapDraftSheet`.
+  final String draftSemanticLabelPrefix;
+
+  /// Semantic label prefix for the draft sheet heading.
+  final String predictedActionSemanticPrefix;
+
+  /// Semantic label prefix for the transcript snippet.
+  final String transcriptSemanticPrefix;
+
+  /// Validation error when a list field does not decode to a JSON array.
+  final String invalidJsonListError;
+
+  /// Validation error when a map field does not decode to a JSON object.
+  final String invalidJsonObjectError;
+
+  /// Semantic label prefix for `LowConfidenceQuickPickChips`.
+  final String disambiguationSemanticPrefix;
+
+  /// Semantic label template for confidence chips (`{label}`, `{percent}`).
+  final String confidenceSemanticFormat;
+
+  /// Formats the semantic label for a quick-pick confidence chip.
+  String formatConfidenceSemantic(String label, int percent) =>
+      confidenceSemanticFormat
+          .replaceAll('{label}', label)
+          .replaceAll('{percent}', '$percent');
+
+  /// Returns a copy of this bundle with selected fields overridden.
+  VoiceAssistantStrings copyWith({
+    String? pttSemanticLabel,
+    String? pttHintListening,
+    String? pttHintProcessing,
+    String? pttHintReady,
+    String? pttHintUnavailable,
+    String? confirmLabel,
+    String? cancelLabel,
+    String? warningTitle,
+    String? noEditableParameters,
+    String? doubleCheckValue,
+    String? needsReviewHint,
+    String? invalidIntegerError,
+    String? invalidNumberError,
+    String? invalidJsonError,
+    String? discardDraftHint,
+    String? commitActionHint,
+    String? quickPickPrompt,
+    String? quickPickEmpty,
+    String? quickPickTapHint,
+    String? retryLabel,
+    String? quickEditLabel,
+    String? emptyTranscriptPlaceholder,
+    String? rejectedOutOfDomain,
+    String? rejectedAmbiguous,
+    String? rejectedUnrecognized,
+    String? rejectedAudioInterrupted,
+    String? rejectedUtteranceTooShort,
+    String? rejectedPermissionDenied,
+    String? rejectedFallback,
+    String? quickEditHint,
+    String? retryHint,
+    String? draftSemanticLabelPrefix,
+    String? predictedActionSemanticPrefix,
+    String? transcriptSemanticPrefix,
+    String? invalidJsonListError,
+    String? invalidJsonObjectError,
+    String? disambiguationSemanticPrefix,
+    String? confidenceSemanticFormat,
+  }) =>
+      VoiceAssistantStrings(
+        pttSemanticLabel: pttSemanticLabel ?? this.pttSemanticLabel,
+        pttHintListening: pttHintListening ?? this.pttHintListening,
+        pttHintProcessing: pttHintProcessing ?? this.pttHintProcessing,
+        pttHintReady: pttHintReady ?? this.pttHintReady,
+        pttHintUnavailable: pttHintUnavailable ?? this.pttHintUnavailable,
+        confirmLabel: confirmLabel ?? this.confirmLabel,
+        cancelLabel: cancelLabel ?? this.cancelLabel,
+        warningTitle: warningTitle ?? this.warningTitle,
+        noEditableParameters: noEditableParameters ?? this.noEditableParameters,
+        doubleCheckValue: doubleCheckValue ?? this.doubleCheckValue,
+        needsReviewHint: needsReviewHint ?? this.needsReviewHint,
+        invalidIntegerError: invalidIntegerError ?? this.invalidIntegerError,
+        invalidNumberError: invalidNumberError ?? this.invalidNumberError,
+        invalidJsonError: invalidJsonError ?? this.invalidJsonError,
+        discardDraftHint: discardDraftHint ?? this.discardDraftHint,
+        commitActionHint: commitActionHint ?? this.commitActionHint,
+        quickPickPrompt: quickPickPrompt ?? this.quickPickPrompt,
+        quickPickEmpty: quickPickEmpty ?? this.quickPickEmpty,
+        quickPickTapHint: quickPickTapHint ?? this.quickPickTapHint,
+        retryLabel: retryLabel ?? this.retryLabel,
+        quickEditLabel: quickEditLabel ?? this.quickEditLabel,
+        emptyTranscriptPlaceholder:
+            emptyTranscriptPlaceholder ?? this.emptyTranscriptPlaceholder,
+        rejectedOutOfDomain: rejectedOutOfDomain ?? this.rejectedOutOfDomain,
+        rejectedAmbiguous: rejectedAmbiguous ?? this.rejectedAmbiguous,
+        rejectedUnrecognized: rejectedUnrecognized ?? this.rejectedUnrecognized,
+        rejectedAudioInterrupted:
+            rejectedAudioInterrupted ?? this.rejectedAudioInterrupted,
+        rejectedUtteranceTooShort:
+            rejectedUtteranceTooShort ?? this.rejectedUtteranceTooShort,
+        rejectedPermissionDenied:
+            rejectedPermissionDenied ?? this.rejectedPermissionDenied,
+        rejectedFallback: rejectedFallback ?? this.rejectedFallback,
+        quickEditHint: quickEditHint ?? this.quickEditHint,
+        retryHint: retryHint ?? this.retryHint,
+        draftSemanticLabelPrefix:
+            draftSemanticLabelPrefix ?? this.draftSemanticLabelPrefix,
+        predictedActionSemanticPrefix:
+            predictedActionSemanticPrefix ?? this.predictedActionSemanticPrefix,
+        transcriptSemanticPrefix:
+            transcriptSemanticPrefix ?? this.transcriptSemanticPrefix,
+        invalidJsonListError: invalidJsonListError ?? this.invalidJsonListError,
+        invalidJsonObjectError:
+            invalidJsonObjectError ?? this.invalidJsonObjectError,
+        disambiguationSemanticPrefix:
+            disambiguationSemanticPrefix ?? this.disambiguationSemanticPrefix,
+        confidenceSemanticFormat:
+            confidenceSemanticFormat ?? this.confidenceSemanticFormat,
+      );
 
   /// Resolves the localized default heading for [reason].
   String rejectionHeading(VoiceRejectionReason? reason) => switch (reason) {

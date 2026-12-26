@@ -68,7 +68,11 @@ class VoiceAssistantSqlCipherPlugin : FlutterPlugin, MethodChannel.MethodCallHan
               mainHandler.post { result.error("NOT_OPEN", "Database is not open.", null) }
               return@execute
             }
-            db.execSQL(sql, args.toTypedArray())
+            if (args.isEmpty()) {
+              db.execSQL(sql)
+            } else {
+              db.execSQL(sql, args.toTypedArray())
+            }
             mainHandler.post { result.success(null) }
           } catch (e: Exception) {
             mainHandler.post { result.error("SQLCIPHER_ERROR", e.message, null) }
@@ -85,7 +89,8 @@ class VoiceAssistantSqlCipherPlugin : FlutterPlugin, MethodChannel.MethodCallHan
               return@execute
             }
             val rows = mutableListOf<Map<String, Any?>>()
-            db.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            val cursorArgs: Array<Any?>? = if (args.isEmpty()) null else args.toTypedArray()
+            db.rawQuery(sql, cursorArgs).use { cursor ->
               val columns = cursor.columnNames
               while (cursor.moveToNext()) {
                 val row = HashMap<String, Any?>(columns.size)

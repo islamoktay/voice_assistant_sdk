@@ -102,10 +102,20 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     _syncFieldsFromDraft(widget.draft);
   }
 
+  bool _draftContentEquals(VoiceActionDraft a, VoiceActionDraft b) {
+    if (identical(a, b)) {
+      return true;
+    }
+    if (a.tool != b.tool || a.rawTranscript != b.rawTranscript) {
+      return false;
+    }
+    return jsonEncode(a.args) == jsonEncode(b.args);
+  }
+
   @override
   void didUpdateWidget(covariant GlanceAndTapDraftSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.draft, widget.draft)) {
+    if (!_draftContentEquals(oldWidget.draft, widget.draft)) {
       _disposeControllers();
       _syncFieldsFromDraft(widget.draft);
     }
@@ -200,9 +210,21 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
       if (double.tryParse(trimmed) == null) {
         return widget.strings.invalidNumberError;
       }
-    } else if (original is List<Object?> || original is Map<String, Object?>) {
+    } else if (original is List<Object?>) {
       try {
-        jsonDecode(trimmed);
+        final decoded = jsonDecode(trimmed);
+        if (decoded is! List<Object?>) {
+          return widget.strings.invalidJsonListError;
+        }
+      } on FormatException {
+        return widget.strings.invalidJsonError;
+      }
+    } else if (original is Map<String, Object?>) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is! Map<Object?, Object?>) {
+          return widget.strings.invalidJsonObjectError;
+        }
       } on FormatException {
         return widget.strings.invalidJsonError;
       }
@@ -260,9 +282,10 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     final keys = draft.args.keys.toList(growable: false);
     _customRenderedFields.clear();
 
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     return Semantics(
       container: true,
-      label: 'Voice action draft confirmation for ${draft.tool}',
+      label: '${widget.strings.draftSemanticLabelPrefix} ${draft.tool}',
       child: Material(
         color: colorScheme.surface,
         elevation: 2,
@@ -271,7 +294,7 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
         child: SafeArea(
           top: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottomInset),
             child: Form(
               key: _formKey,
               child: Column(
@@ -289,7 +312,8 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
                       Expanded(
                         child: Semantics(
                           header: true,
-                          label: 'Predicted action: $headingText',
+                          label:
+                              '${widget.strings.predictedActionSemanticPrefix}: $headingText',
                           child: Text(
                             headingText,
                             style: theme.textTheme.titleMedium?.copyWith(
@@ -308,7 +332,8 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
                   if (draft.rawTranscript.trim().isNotEmpty) ...<Widget>[
                     const SizedBox(height: 8),
                     Semantics(
-                      label: 'Transcript: ${draft.rawTranscript}',
+                      label:
+                          '${widget.strings.transcriptSemanticPrefix}: ${draft.rawTranscript}',
                       child: Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,

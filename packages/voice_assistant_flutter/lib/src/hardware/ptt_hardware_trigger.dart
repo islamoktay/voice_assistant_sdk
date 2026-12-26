@@ -313,12 +313,19 @@ class PttHardwareTrigger {
         return true;
 
       case PttHardwareEventType.release:
-      case PttHardwareEventType.cancel:
         if (_activeSource != event.source) {
           return false;
         }
         _activeSource = null;
         _dispatchStop();
+        return true;
+
+      case PttHardwareEventType.cancel:
+        if (_activeSource != event.source) {
+          return false;
+        }
+        _activeSource = null;
+        _dispatchAbort();
         return true;
     }
   }
@@ -373,11 +380,27 @@ class PttHardwareTrigger {
   }
 
   void _dispatchStart() {
-    unawaited(controller.startPtt().catchError(_handleError));
+    final active = _activeSource;
+    unawaited(
+      controller.startPtt().catchError((Object error, StackTrace stackTrace) {
+        if (_activeSource == active) {
+          _activeSource = null;
+        }
+        _handleError(error, stackTrace);
+      }),
+    );
   }
 
   void _dispatchStop() {
     unawaited(controller.stopPtt().catchError(_handleError));
+  }
+
+  void _dispatchAbort() {
+    unawaited(
+      controller
+          .abortListening(message: 'Hardware PTT hold was cancelled.')
+          .catchError(_handleError),
+    );
   }
 
   void _handleError(Object error, StackTrace stackTrace) {

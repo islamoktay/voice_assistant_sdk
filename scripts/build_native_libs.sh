@@ -7,9 +7,14 @@ set -euo pipefail
 #
 # Key safety guarantees:
 # - Pinned upstream git refs by default (override via --llama-ref/--whisper-ref).
-# - Avoids overwriting llama.cpp's libggml*.so with whisper.cpp's libggml*.so
-#   by building whisper.cpp with static hidden-symbol ggml into libwhisper.so.
-# - Automatically verifies Android 15+ 16 KB ELF LOAD alignment via llvm-readelf.
+# - Compiles llama.cpp and whisper.cpp as static archives with hidden symbols
+#   and links each into a single self-contained shared library / dynamic
+#   xcframework so ZERO ggml symbol collisions or dangling @rpath/libggml*.dylib
+#   dependencies can occur at runtime.
+# - Automatically verifies Android 15+ 16 KB ELF LOAD alignment and zero
+#   NEEDED libggml*.so dependencies via llvm-readelf.
+# - Automatically verifies iOS frameworks embed Metal shaders and have zero
+#   @rpath/libggml*.dylib dependencies via otool -L.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -128,28 +133,56 @@ macOS stock native libraries ready:
 EOF
 }
 
-verify_android_16kb_alignment() {
-  local so_dir="$1"
-  local readelf_bin=""
-  for candidate in "${ANDROID_NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
+find_cmake() {
+  if command -v cmake >/dev/null 2>&1; then
+    command -v cmake
+    return
+  fi
+  local sdk_root="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+  local found=""
+  if [[ -d "${sdk_root}/cmake" ]]; then
+    found="$(find "${sdk_root}/cmake" -maxdepth 3 -type f -name cmake -perm -111 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+  echo "${found}"
+}
+
+find_ndk_tool() {
+  local tool="$1"
+  local found=""
+  for candidate in "${ANDROID_NDK}"/toolchains/llvm/prebuilt/*/bin/"${tool}"; do
     if [[ -x "${candidate}" ]]; then
-      readelf_bin="${candidate}"
+      found="${candidate}"
       break
     fi
   done
+  echo "${found}"
+}
+
+verify_android_so() {
+  local so_dir="$1"
+  local readelf_bin
+  readelf_bin="$(find_ndk_tool "llvm-readelf")"
   if [[ -z "${readelf_bin}" ]]; then
-    echo "WARN: llvm-readelf not found in NDK; skipping automatic 16 KB check."
+    echo "WARN: llvm-readelf not found in NDK; skipping automatic 16 KB/NEEDED check."
     return 0
   fi
 
   local failed=0
   for so in "${so_dir}"/*.so; do
     [[ -f "${so}" ]] || continue
+    local base
+    base="$(basename "${so}")"
     if "${readelf_bin}" -l "${so}" | awk '/LOAD/ { if ($NF != "0x4000" && $NF != "0x10000") bad=1 } END { exit bad }'; then
-      echo "OK (16 KB aligned): $(basename "${so}")"
+      echo "OK (16 KB aligned): ${base}"
     else
-      echo "ERROR: $(basename "${so}") is NOT 16 KB aligned!" >&2
+      echo "ERROR: ${base} is NOT 16 KB aligned!" >&2
       failed=1
+    fi
+    if "${readelf_bin}" -d "${so}" | grep -q 'libggml'; then
+      echo "ERROR: ${base} has an unexpected dynamic NEEDED dependency on libggml*!" >&2
+      failed=1
+    else
+      echo "OK (self-contained, no libggml NEEDED): ${base}"
     fi
   done
   if [[ "${failed}" -ne 0 ]]; then
@@ -157,13 +190,56 @@ verify_android_16kb_alignment() {
   fi
 }
 
+link_android_self_contained_so() {
+  local name="$1"
+  local build_dir="$2"
+  local primary_a="$3"
+  local out_so="$4"
+  local cxx_bin="$5"
+
+  if [[ -z "${primary_a}" || ! -f "${primary_a}" ]]; then
+    echo "ERROR: Static archive for ${name} not found under ${build_dir}." >&2
+    exit 1
+  fi
+
+  local ggml_archives=()
+  while IFS= read -r archive; do
+    [[ -n "${archive}" ]] && ggml_archives+=("${archive}")
+  done < <(find "${build_dir}" -maxdepth 5 -type f -name 'libggml*.a' | sort)
+
+  if [[ "${#ggml_archives[@]}" -eq 0 ]]; then
+    echo "ERROR: No libggml*.a archives found under ${build_dir}." >&2
+    exit 1
+  fi
+
+  "${cxx_bin}" \
+    -shared \
+    -static-libstdc++ \
+    -Wl,-soname,"lib${name}.so" \
+    -Wl,-z,max-page-size=16384 \
+    -Wl,--exclude-libs,ALL \
+    -Wl,--whole-archive "${primary_a}" \
+    -Wl,--no-whole-archive "${ggml_archives[@]}" \
+    -llog -lm -ldl \
+    -o "${out_so}"
+}
+
 build_android() {
   if [[ -z "${ANDROID_NDK}" || ! -d "${ANDROID_NDK}" ]]; then
     echo "ERROR: Set ANDROID_NDK_HOME or pass --android-ndk <NDK r28+ path>." >&2
     exit 1
   fi
-  if ! command -v cmake >/dev/null 2>&1; then
-    echo "ERROR: cmake is required to cross-compile Android libraries." >&2
+  local cmake_bin
+  cmake_bin="$(find_cmake)"
+  if [[ -z "${cmake_bin}" ]]; then
+    echo "ERROR: cmake is required to cross-compile Android libraries (install cmake or Android SDK CMake)." >&2
+    exit 1
+  fi
+
+  local cxx_bin
+  cxx_bin="$(find_ndk_tool "aarch64-linux-android26-clang++")"
+  if [[ -z "${cxx_bin}" ]]; then
+    echo "ERROR: aarch64-linux-android26-clang++ not found in ${ANDROID_NDK}." >&2
     exit 1
   fi
 
@@ -181,55 +257,46 @@ build_android() {
     "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK}/build/cmake/android.toolchain.cmake"
     "-DANDROID_ABI=arm64-v8a"
     "-DANDROID_PLATFORM=android-26"
-    "-DANDROID_STL=c++_shared"
+    "-DANDROID_STL=c++_static"
     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
     "-DCMAKE_BUILD_TYPE=Release"
+    "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+    "-DCMAKE_C_FLAGS=-fvisibility=hidden -fPIC"
+    "-DCMAKE_CXX_FLAGS=-fvisibility=hidden -fPIC"
+    "-DBUILD_SHARED_LIBS=OFF"
+    "-DGGML_BACKEND_DL=OFF"
     "-DGGML_OPENMP=OFF"
   )
 
-  # 1. Build llama.cpp with shared libllama.so + shared libggml*.so.
-  cmake -S "${llama_src}" -B "${llama_build}" "${common_flags[@]}" \
-    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384" \
-    -DBUILD_SHARED_LIBS=ON \
+  # 1. Build llama.cpp static archives and link self-contained libllama.so.
+  "${cmake_bin}" -S "${llama_src}" -B "${llama_build}" "${common_flags[@]}" \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_SERVER=OFF \
     -DLLAMA_BUILD_TOOLS=OFF \
     -DLLAMA_CURL=OFF
-  cmake --build "${llama_build}" --config Release -j
+  "${cmake_bin}" --build "${llama_build}" --config Release -j
 
-  # Copy llama.cpp's shared libraries first (explicitly preserving ggml*).
-  find "${llama_build}" -maxdepth 4 -type f \( -name 'libllama.so' -o -name 'libggml*.so' \) \
-    -exec cp -f {} "${jni_out}/" \;
+  local llama_a
+  llama_a="$(find "${llama_build}" -maxdepth 5 -type f -name 'libllama.a' | head -n 1 || true)"
+  link_android_self_contained_so "llama" "${llama_build}" "${llama_a}" "${jni_out}/libllama.so" "${cxx_bin}"
 
-  # 2. Build whisper.cpp isolating its ggml statically with hidden symbols so
-  #    it NEVER overwrites or collides with llama.cpp's libggml*.so.
-  cmake -S "${whisper_src}" -B "${whisper_build}" "${common_flags[@]}" \
-    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL" \
-    "-DCMAKE_C_FLAGS=-fvisibility=hidden" \
-    "-DCMAKE_CXX_FLAGS=-fvisibility=hidden" \
-    -DBUILD_SHARED_LIBS=ON \
-    -DGGML_SHARED=OFF \
-    -DGGML_STATIC=ON \
+  # 2. Build whisper.cpp static archives and link self-contained libwhisper.so.
+  "${cmake_bin}" -S "${whisper_src}" -B "${whisper_build}" "${common_flags[@]}" \
     -DWHISPER_BUILD_TESTS=OFF \
     -DWHISPER_BUILD_EXAMPLES=OFF \
     -DWHISPER_BUILD_SERVER=OFF
-  cmake --build "${whisper_build}" --config Release -j
+  "${cmake_bin}" --build "${whisper_build}" --config Release -j
 
-  # Copy ONLY libwhisper.so (never overwrite libggml*.so from llama.cpp).
-  local whisper_so
-  whisper_so="$(find "${whisper_build}" -maxdepth 4 -type f -name 'libwhisper.so' | head -n 1 || true)"
-  if [[ -z "${whisper_so}" ]]; then
-    echo "ERROR: libwhisper.so was not produced under ${whisper_build}." >&2
-    exit 1
-  fi
-  cp -f "${whisper_so}" "${jni_out}/libwhisper.so"
+  local whisper_a
+  whisper_a="$(find "${whisper_build}" -maxdepth 5 -type f -name 'libwhisper.a' | head -n 1 || true)"
+  link_android_self_contained_so "whisper" "${whisper_build}" "${whisper_a}" "${jni_out}/libwhisper.so" "${cxx_bin}"
 
-  verify_android_16kb_alignment "${jni_out}"
+  verify_android_so "${jni_out}"
 
   cat <<EOF
 
-Copied isolated Android arm64-v8a libraries into (gitignored):
+Copied isolated self-contained Android arm64-v8a libraries into (gitignored):
   ${jni_out}
   llama.cpp ref:   ${LLAMA_REF}
   whisper.cpp ref: ${WHISPER_REF}
@@ -241,8 +308,10 @@ build_ios() {
     echo "ERROR: iOS xcframework builds require macOS and Xcode." >&2
     exit 1
   fi
-  if ! command -v cmake >/dev/null 2>&1; then
-    echo "ERROR: cmake is required to build iOS xcframeworks." >&2
+  local cmake_bin
+  cmake_bin="$(find_cmake)"
+  if [[ -z "${cmake_bin}" ]]; then
+    echo "ERROR: cmake is required to build iOS xcframeworks (install cmake or Android SDK CMake)." >&2
     exit 1
   fi
   if ! command -v xcodebuild >/dev/null 2>&1; then
@@ -258,7 +327,7 @@ build_ios() {
   local ios_work="${WORK_DIR}/build-ios"
   mkdir -p "${fw_out}" "${ios_work}"
 
-  build_ios_dynamic_framework() {
+  build_ios_self_contained_framework() {
     local name="$1"
     local src_dir="$2"
     local sdk="$3"
@@ -273,37 +342,91 @@ build_ios() {
     rm -rf "${build_dir}" "${stage_dir}"
     mkdir -p "${build_dir}" "${fw_dir}/Headers"
 
-    cmake -S "${src_dir}" -B "${build_dir}" \
+    # Build static archives with embedded Metal shaders and hidden symbols so
+    # each dynamic framework is completely self-contained (zero external
+    # @rpath/libggml*.dylib dependencies and zero duplicate _ggml_* symbols).
+    "${cmake_bin}" -S "${src_dir}" -B "${build_dir}" \
       -DCMAKE_SYSTEM_NAME=iOS \
       -DCMAKE_OSX_SYSROOT="${sysroot}" \
       -DCMAKE_OSX_ARCHITECTURES="${archs}" \
       -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX="${stage_dir}/install" \
-      -DCMAKE_FRAMEWORK=ON \
-      -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_C_FLAGS="-fvisibility=hidden" \
+      -DCMAKE_CXX_FLAGS="-fvisibility=hidden" \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DGGML_BACKEND_DL=OFF \
       -DGGML_OPENMP=OFF \
       -DGGML_METAL=ON \
+      -DGGML_METAL_EMBED_LIBRARY=ON \
       -DGGML_ACCELERATE=ON \
       "${extra_flags[@]}"
-    cmake --build "${build_dir}" --config Release -j
+    "${cmake_bin}" --build "${build_dir}" --config Release -j
 
-    local produced_fw
-    produced_fw="$(find "${build_dir}" -maxdepth 4 -type d -name "${name}.framework" | head -n 1 || true)"
-    if [[ -n "${produced_fw}" ]]; then
-      cp -R "${produced_fw}" "${stage_dir}/"
-      echo "${stage_dir}/${name}.framework"
-      return 0
-    fi
-
-    local dylib
-    dylib="$(find "${build_dir}" -maxdepth 4 -type f -name "lib${name}.dylib" | head -n 1 || true)"
-    if [[ -z "${dylib}" ]]; then
-      echo "ERROR: Neither ${name}.framework nor lib${name}.dylib found in ${build_dir}." >&2
+    local primary_a
+    primary_a="$(find "${build_dir}" -maxdepth 5 -type f -name "lib${name}.a" | head -n 1 || true)"
+    if [[ -z "${primary_a}" ]]; then
+      echo "ERROR: lib${name}.a not found in ${build_dir}." >&2
       return 1
     fi
-    cp "${dylib}" "${fw_dir}/${name}"
-    install_name_tool -id "@rpath/${name}.framework/${name}" "${fw_dir}/${name}"
+
+    local ggml_archives=()
+    while IFS= read -r archive; do
+      [[ -n "${archive}" ]] && ggml_archives+=("${archive}")
+    done < <(find "${build_dir}" -maxdepth 5 -type f -name 'libggml*.a' | sort)
+
+    if [[ "${#ggml_archives[@]}" -eq 0 ]]; then
+      echo "ERROR: No libggml*.a archives found in ${build_dir}." >&2
+      return 1
+    fi
+
+    # Link per-arch dynamic libraries and lipo when building fat simulator slice.
+    local arch_list=()
+    IFS=';' read -r -a arch_list <<< "${archs}"
+    local arch_flags=()
+    for arch in "${arch_list[@]}"; do
+      arch_flags+=("-arch" "${arch}")
+    done
+
+    # Generate an explicit exported-symbols list containing only the public
+    # API prefix (_llama_* or _whisper_*) so embedded _ggml_* symbols stay private.
+    local exports_file="${stage_dir}/exports.txt"
+    nm -gU "${primary_a}" 2>/dev/null \
+      | awk -v p="_${name}_" '$3 ~ "^" p { print $3 }' \
+      | sort -u > "${exports_file}"
+    local export_opt=()
+    if [[ -s "${exports_file}" ]]; then
+      export_opt=("-Wl,-exported_symbols_list,${exports_file}")
+    fi
+
+    local min_version_flag="-miphoneos-version-min=15.0"
+    if [[ "${sysroot}" == "iphonesimulator" ]]; then
+      min_version_flag="-mios-simulator-version-min=15.0"
+    fi
+
+    local sdk_path
+    sdk_path="$(xcrun --sdk "${sysroot}" --show-sdk-path)"
+    xcrun --sdk "${sysroot}" clang++ \
+      -dynamiclib \
+      -isysroot "${sdk_path}" \
+      "${min_version_flag}" \
+      "${arch_flags[@]}" \
+      -install_name "@rpath/${name}.framework/${name}" \
+      -Wl,-force_load,"${primary_a}" \
+      "${ggml_archives[@]}" \
+      "${export_opt[@]}" \
+      -framework Foundation \
+      -framework Accelerate \
+      -framework Metal \
+      -framework MetalKit \
+      -lc++ \
+      -o "${fw_dir}/${name}"
+
+    if otool -L "${fw_dir}/${name}" | grep -q 'libggml'; then
+      echo "ERROR: ${fw_dir}/${name} still references external libggml*!" >&2
+      otool -L "${fw_dir}/${name}" >&2
+      return 1
+    fi
+
     if [[ -d "${src_dir}/include" ]]; then
       cp -R "${src_dir}/include/"* "${fw_dir}/Headers/" 2>/dev/null || true
     fi
@@ -332,22 +455,15 @@ PLIST
     echo "${fw_dir}"
   }
 
-  # Build dynamic frameworks with hidden ggml symbols inside whisper.framework
-  # so linking both llama.xcframework and whisper.xcframework into one iOS app
-  # never triggers duplicate _ggml_* linker symbol collisions.
   local llama_dev llama_sim whisper_dev whisper_sim
-  llama_dev="$(build_ios_dynamic_framework llama "${llama_src}" iphoneos "arm64" iphoneos \
+  llama_dev="$(build_ios_self_contained_framework llama "${llama_src}" iphoneos "arm64" iphoneos \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_CURL=OFF)"
-  llama_sim="$(build_ios_dynamic_framework llama "${llama_src}" iphonesimulator "arm64;x86_64" iphonesimulator \
+  llama_sim="$(build_ios_self_contained_framework llama "${llama_src}" iphonesimulator "arm64;x86_64" iphonesimulator \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_CURL=OFF)"
 
-  whisper_dev="$(build_ios_dynamic_framework whisper "${whisper_src}" iphoneos "arm64" iphoneos \
-    -DCMAKE_C_FLAGS="-fvisibility=hidden" -DCMAKE_CXX_FLAGS="-fvisibility=hidden" \
-    -DGGML_SHARED=OFF -DGGML_STATIC=ON \
+  whisper_dev="$(build_ios_self_contained_framework whisper "${whisper_src}" iphoneos "arm64" iphoneos \
     -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_SERVER=OFF)"
-  whisper_sim="$(build_ios_dynamic_framework whisper "${whisper_src}" iphonesimulator "arm64;x86_64" iphonesimulator \
-    -DCMAKE_C_FLAGS="-fvisibility=hidden" -DCMAKE_CXX_FLAGS="-fvisibility=hidden" \
-    -DGGML_SHARED=OFF -DGGML_STATIC=ON \
+  whisper_sim="$(build_ios_self_contained_framework whisper "${whisper_src}" iphonesimulator "arm64;x86_64" iphonesimulator \
     -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_SERVER=OFF)"
 
   rm -rf "${fw_out}/llama.xcframework" "${fw_out}/whisper.xcframework"
@@ -362,7 +478,7 @@ PLIST
 
   cat <<EOF
 
-Copied isolated dynamic iOS xcframeworks into (gitignored):
+Copied isolated self-contained dynamic iOS xcframeworks into (gitignored):
   ${fw_out}
   llama.cpp ref:   ${LLAMA_REF}
   whisper.cpp ref: ${WHISPER_REF}

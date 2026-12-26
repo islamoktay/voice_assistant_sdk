@@ -15,7 +15,7 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   private static let interruptionsChannelName = "voice_assistant_flutter/audio_interruptions"
   private static let framesChannelName = "voice_assistant_flutter/audio_frames"
   private static let hardwarePttChannelName = "voice_assistant_flutter/hardware_ptt"
-  private static let targetSampleRate: Double = 16000.0
+  private static let defaultSampleRate: Double = 16000.0
   private static let defaultKeyAlias = "voice_assistant_telemetry_key_v1"
 
   private let registrar: FlutterPluginRegistrar
@@ -26,6 +26,9 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   private var isRecording = false
   private var isStreaming = false
   private var tapInstalled = false
+  private var activeEnableAgc = true
+  private var activeSampleRate: Double = defaultSampleRate
+  private var selectedRoute: String = "builtInMic"
   private var routeSink: FlutterEventSink?
   private var interruptionSink: FlutterEventSink?
   private var frameSink: FlutterEventSink?
@@ -33,6 +36,7 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   private var observersRegistered = false
   private var remoteCommandTarget: Any?
   private var remotePttActive = false
+  private var isReconfiguring = false
 
   init(registrar: FlutterPluginRegistrar) {
     self.registrar = registrar
@@ -40,13 +44,27 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   }
 
   deinit {
+    cleanupResources()
+  }
+
+  public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+    cleanupResources()
+  }
+
+  private func cleanupResources() {
     NotificationCenter.default.removeObserver(self)
+    observersRegistered = false
     removeRemotePttCommands()
     audioLock.lock()
     isRecording = false
     isStreaming = false
+    pcmBuffer.removeAll(keepingCapacity: false)
     audioLock.unlock()
-    teardownAudioTapIfIdle()
+    teardownAudioTap()
+    routeSink = nil
+    interruptionSink = nil
+    frameSink = nil
+    hardwarePttSink = nil
   }
 
   public static func register(with registrar: FlutterPluginRegistrar) {
@@ -62,13 +80,14 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       binaryMessenger: registrar.messenger()
     )
     routeChannel.setStreamHandler(SimpleStreamHandler(
-      onListen: { sink in
+      onListen: { [weak instance] sink in
+        guard let instance = instance else { return }
         instance.routeSink = sink
         instance.registerAudioObservers()
         instance.emitAvailableRoutes()
       },
-      onCancel: {
-        instance.routeSink = nil
+      onCancel: { [weak instance] in
+        instance?.routeSink = nil
       }
     ))
 
@@ -77,12 +96,13 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       binaryMessenger: registrar.messenger()
     )
     interruptionChannel.setStreamHandler(SimpleStreamHandler(
-      onListen: { sink in
+      onListen: { [weak instance] sink in
+        guard let instance = instance else { return }
         instance.interruptionSink = sink
         instance.registerAudioObservers()
       },
-      onCancel: {
-        instance.interruptionSink = nil
+      onCancel: { [weak instance] in
+        instance?.interruptionSink = nil
       }
     ))
 
@@ -91,10 +111,11 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       binaryMessenger: registrar.messenger()
     )
     frameChannel.setStreamHandler(SimpleStreamHandler(
-      onListen: { sink in
-        instance.frameSink = sink
+      onListen: { [weak instance] sink in
+        instance?.frameSink = sink
       },
-      onCancel: {
+      onCancel: { [weak instance] in
+        guard let instance = instance else { return }
         instance.frameSink = nil
         instance.stopFrameStream()
       }
@@ -105,11 +126,13 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       binaryMessenger: registrar.messenger()
     )
     pttChannel.setStreamHandler(SimpleStreamHandler(
-      onListen: { sink in
+      onListen: { [weak instance] sink in
+        guard let instance = instance else { return }
         instance.hardwarePttSink = sink
         instance.configureRemotePttCommands()
       },
-      onCancel: {
+      onCancel: { [weak instance] in
+        guard let instance = instance else { return }
         instance.hardwarePttSink = nil
         instance.removeRemotePttCommands()
       }
@@ -132,15 +155,26 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
         }
       }
     case "getAvailableRoutes":
+      ensurePlayAndRecordCategoryForDiscovery()
       result(queryAvailableRoutes())
     case "selectInputRoute":
       let route = args?["route"] as? String ?? "builtInMic"
-      applyInputRoute(route)
-      result(nil)
-    case "startRecording":
-      let route = args?["route"] as? String ?? "builtInMic"
       do {
-        try startRecording(route: route)
+        try selectInputRoute(route)
+        result(nil)
+      } catch {
+        result(FlutterError(code: "ROUTE_SELECT_FAILED", message: error.localizedDescription, details: nil))
+      }
+    case "startRecording":
+      let route = args?["route"] as? String ?? selectedRoute
+      let enableAgc = args?["enableAgc"] as? Bool ?? true
+      let sampleRateHz = (args?["sampleRateHz"] as? NSNumber)?.doubleValue ?? Self.defaultSampleRate
+      if AVAudioSession.sharedInstance().recordPermission == .denied {
+        result(FlutterError(code: "PERMISSION_DENIED", message: "Microphone permission is denied.", details: nil))
+        return
+      }
+      do {
+        try startRecording(route: route, enableAgc: enableAgc, sampleRateHz: sampleRateHz)
         result(nil)
       } catch {
         result(FlutterError(code: "RECORD_START_FAILED", message: error.localizedDescription, details: nil))
@@ -151,9 +185,14 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       abortRecording()
       result(nil)
     case "startFrameStream":
+      let sampleRateHz = (args?["sampleRateHz"] as? NSNumber)?.doubleValue ?? Self.defaultSampleRate
+      if AVAudioSession.sharedInstance().recordPermission == .denied {
+        result(FlutterError(code: "PERMISSION_DENIED", message: "Microphone permission is denied.", details: nil))
+        return
+      }
       do {
-        try startFrameStream()
-        result(Int(Self.targetSampleRate))
+        try startFrameStream(sampleRateHz: sampleRateHz)
+        result(Int(sampleRateHz))
       } catch {
         result(FlutterError(code: "FRAME_STREAM_FAILED", message: error.localizedDescription, details: nil))
       }
@@ -166,7 +205,13 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
         result(FlutterError(code: "INVALID_ARGS", message: "assetKey and destPath are required.", details: nil))
         return
       }
-      ioQueue.async {
+      ioQueue.async { [weak self] in
+        guard let self = self else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DISPOSED", message: "Plugin detached.", details: nil))
+          }
+          return
+        }
         do {
           let payload = try self.extractAssetStreaming(assetKey: assetKey, destPath: destPath)
           DispatchQueue.main.async { result(payload) }
@@ -178,7 +223,13 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       }
     case "getOrCreateTelemetryKey":
       let alias = args?["alias"] as? String ?? Self.defaultKeyAlias
-      ioQueue.async {
+      ioQueue.async { [weak self] in
+        guard let self = self else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DISPOSED", message: "Plugin detached.", details: nil))
+          }
+          return
+        }
         do {
           let key = try self.getOrCreateTelemetryKey(alias: alias)
           DispatchQueue.main.async { result(key) }
@@ -193,31 +244,56 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     }
   }
 
-  private func configureAudioSession() throws {
+  /// Ensures `.playAndRecord` is set before querying `availableInputs` so
+  /// Bluetooth/wired headsets are visible even prior to the first recording.
+  private func ensurePlayAndRecordCategoryForDiscovery() {
     let session = AVAudioSession.sharedInstance()
+    if session.category != .playAndRecord {
+      try? session.setCategory(
+        .playAndRecord,
+        mode: activeEnableAgc ? .voiceChat : .measurement,
+        options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+      )
+    }
+  }
+
+  private func configureAudioSession(enableAgc: Bool, targetSampleRate: Double) throws {
+    let session = AVAudioSession.sharedInstance()
+    let mode: AVAudioSession.Mode = enableAgc ? .voiceChat : .measurement
     try session.setCategory(
       .playAndRecord,
-      mode: .measurement,
+      mode: mode,
       options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
     )
-    try session.setPreferredSampleRate(Self.targetSampleRate)
+    try session.setPreferredSampleRate(targetSampleRate)
     try session.setActive(true)
   }
 
   /// Installs a single shared bus-0 tap that feeds both PTT recording and
   /// wake-word frame streaming so concurrent stop/start calls never clobber
   /// each other's audio tap.
-  private func ensureAudioTapInstalled() throws {
-    if tapInstalled {
+  private func ensureAudioTapInstalled(targetSampleRate: Double) throws {
+    if tapInstalled && audioEngine.isRunning && activeSampleRate == targetSampleRate {
       return
     }
-    try configureAudioSession()
+    if tapInstalled {
+      audioEngine.inputNode.removeTap(onBus: 0)
+      audioEngine.stop()
+      tapInstalled = false
+    }
 
     let inputNode = audioEngine.inputNode
     let inputFormat = inputNode.outputFormat(forBus: 0)
+    guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
+      throw NSError(
+        domain: "VoiceAssistant",
+        code: 2,
+        userInfo: [NSLocalizedDescriptionKey: "Invalid audio input format (sampleRate=\(inputFormat.sampleRate), channels=\(inputFormat.channelCount))."]
+      )
+    }
     guard let targetFormat = AVAudioFormat(
       commonFormat: .pcmFormatInt16,
-      sampleRate: Self.targetSampleRate,
+      sampleRate: targetSampleRate,
       channels: 1,
       interleaved: true
     ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
@@ -253,24 +329,19 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
         self.audioLock.unlock()
       }
       if shouldStream {
-        DispatchQueue.main.async {
-          self.frameSink?(FlutterStandardTypedData(bytes: data))
+        DispatchQueue.main.async { [weak self] in
+          self?.frameSink?(FlutterStandardTypedData(bytes: data))
         }
       }
     }
 
     audioEngine.prepare()
     try audioEngine.start()
+    activeSampleRate = targetSampleRate
     tapInstalled = true
   }
 
-  private func teardownAudioTapIfIdle() {
-    audioLock.lock()
-    let stillActive = isRecording || isStreaming
-    audioLock.unlock()
-    if stillActive {
-      return
-    }
+  private func teardownAudioTap() {
     if tapInstalled {
       audioEngine.inputNode.removeTap(onBus: 0)
       audioEngine.stop()
@@ -282,7 +353,17 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     }
   }
 
-  private func startRecording(route: String) throws {
+  private func teardownAudioTapIfIdle() {
+    audioLock.lock()
+    let stillActive = isRecording || isStreaming
+    audioLock.unlock()
+    if stillActive {
+      return
+    }
+    teardownAudioTap()
+  }
+
+  private func startRecording(route: String, enableAgc: Bool, sampleRateHz: Double) throws {
     audioLock.lock()
     if isRecording {
       audioLock.unlock()
@@ -291,8 +372,15 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     pcmBuffer.removeAll(keepingCapacity: true)
     audioLock.unlock()
 
-    try ensureAudioTapInstalled()
-    applyInputRoute(route)
+    registerAudioObservers()
+    activeEnableAgc = enableAgc
+    selectedRoute = route
+
+    // Configure session and select preferred input BEFORE starting AVAudioEngine
+    // so changing input route does not immediately fire a configuration change.
+    try configureAudioSession(enableAgc: enableAgc, targetSampleRate: sampleRateHz)
+    try? applyInputRoute(route)
+    try ensureAudioTapInstalled(targetSampleRate: sampleRateHz)
 
     audioLock.lock()
     isRecording = true
@@ -306,6 +394,7 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       return Data()
     }
     isRecording = false
+    remotePttActive = false
     let data = pcmBuffer
     pcmBuffer.removeAll(keepingCapacity: false)
     audioLock.unlock()
@@ -317,13 +406,14 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   private func abortRecording() {
     audioLock.lock()
     isRecording = false
+    remotePttActive = false
     pcmBuffer.removeAll(keepingCapacity: false)
     audioLock.unlock()
 
     teardownAudioTapIfIdle()
   }
 
-  private func startFrameStream() throws {
+  private func startFrameStream(sampleRateHz: Double) throws {
     audioLock.lock()
     if isStreaming {
       audioLock.unlock()
@@ -331,7 +421,10 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     }
     audioLock.unlock()
 
-    try ensureAudioTapInstalled()
+    registerAudioObservers()
+    try configureAudioSession(enableAgc: activeEnableAgc, targetSampleRate: sampleRateHz)
+    try? applyInputRoute(selectedRoute)
+    try ensureAudioTapInstalled(targetSampleRate: sampleRateHz)
 
     audioLock.lock()
     isStreaming = true
@@ -350,12 +443,48 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     teardownAudioTapIfIdle()
   }
 
+  private func restartTapIfActive() {
+    audioLock.lock()
+    let active = isRecording || isStreaming
+    let sampleRate = activeSampleRate
+    audioLock.unlock()
+    guard active, !isReconfiguring else { return }
+
+    isReconfiguring = true
+    defer { isReconfiguring = false }
+    do {
+      try configureAudioSession(enableAgc: activeEnableAgc, targetSampleRate: sampleRate)
+      try? applyInputRoute(selectedRoute)
+      if tapInstalled {
+        audioEngine.inputNode.removeTap(onBus: 0)
+        audioEngine.stop()
+        tapInstalled = false
+      }
+      try ensureAudioTapInstalled(targetSampleRate: sampleRate)
+    } catch {
+      let payload: [String: Any] = [
+        "reason": "hardwareDisconnect",
+        "message": "Failed to recover audio engine after route/config change: \(error.localizedDescription)",
+      ]
+      DispatchQueue.main.async { [weak self] in
+        self?.interruptionSink?(payload)
+      }
+    }
+  }
+
   private static func convertToPcm16Data(
     buffer: AVAudioPCMBuffer,
     converter: AVAudioConverter,
     targetFormat: AVAudioFormat
   ) -> Data? {
-    let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+    let sourceRate = buffer.format.sampleRate
+    guard sourceRate > 0 && buffer.frameLength > 0 else {
+      return nil
+    }
+    let ratio = targetFormat.sampleRate / sourceRate
+    guard ratio.isFinite && ratio > 0 else {
+      return nil
+    }
     let outFrames = AVAudioFrameCount(max(1, Int(Double(buffer.frameLength) * ratio) + 16))
     guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
       return nil
@@ -401,23 +530,41 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     return routes
   }
 
-  private func applyInputRoute(_ route: String) {
+  private func selectInputRoute(_ route: String) throws {
+    ensurePlayAndRecordCategoryForDiscovery()
+    if route != "builtInMic" && !queryAvailableRoutes().contains(route) {
+      throw NSError(
+        domain: "VoiceAssistant",
+        code: 10,
+        userInfo: [NSLocalizedDescriptionKey: "Audio input route '\(route)' is not available."]
+      )
+    }
+    selectedRoute = route
+    try applyInputRoute(route)
+  }
+
+  private func applyInputRoute(_ route: String) throws {
     let session = AVAudioSession.sharedInstance()
     let inputs = session.availableInputs ?? []
     let target: AVAudioSessionPortDescription?
     switch route {
     case "bluetoothLeHeadset":
       target = inputs.first { $0.portType == .bluetoothLE }
-        ?? inputs.first { $0.portType == .bluetoothHFP }
     case "bluetoothHeadset":
       target = inputs.first { $0.portType == .bluetoothHFP }
-        ?? inputs.first { $0.portType == .bluetoothLE }
     case "wiredHeadset":
       target = inputs.first { $0.portType == .headsetMic || $0.portType == .usbAudio }
     default:
       target = inputs.first { $0.portType == .builtInMic }
     }
-    try? session.setPreferredInput(target)
+    if route != "builtInMic" && target == nil {
+      throw NSError(
+        domain: "VoiceAssistant",
+        code: 11,
+        userInfo: [NSLocalizedDescriptionKey: "No matching input port found for route '\(route)'."]
+      )
+    }
+    try session.setPreferredInput(target)
   }
 
   private func registerAudioObservers() {
@@ -436,32 +583,52 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       name: AVAudioSession.interruptionNotification,
       object: nil
     )
+    nc.addObserver(
+      self,
+      selector: #selector(handleEngineConfigurationChange(_:)),
+      name: .AVAudioEngineConfigurationChange,
+      object: audioEngine
+    )
   }
 
   @objc private func handleRouteChange(_ notification: Notification) {
     emitAvailableRoutes()
   }
 
+  @objc private func handleEngineConfigurationChange(_ notification: Notification) {
+    restartTapIfActive()
+  }
+
   @objc private func handleInterruption(_ notification: Notification) {
     guard let info = notification.userInfo,
           let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-          let type = AVAudioSession.InterruptionType(rawValue: rawType),
-          type == .began else {
+          let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
       return
     }
-    let payload: [String: Any] = [
-      "reason": "audioFocusLossTransient",
-      "message": "AVAudioSession interruption began.",
-    ]
-    DispatchQueue.main.async {
-      self.interruptionSink?(payload)
+    if type == .began {
+      audioLock.lock()
+      remotePttActive = false
+      audioLock.unlock()
+      let payload: [String: Any] = [
+        "reason": "audioFocusLossTransient",
+        "message": "AVAudioSession interruption began.",
+      ]
+      DispatchQueue.main.async { [weak self] in
+        self?.interruptionSink?(payload)
+      }
+    } else if type == .ended {
+      let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+      let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+      if options.contains(.shouldResume) {
+        restartTapIfActive()
+      }
     }
   }
 
   private func emitAvailableRoutes() {
     let routes = queryAvailableRoutes()
-    DispatchQueue.main.async {
-      self.routeSink?(routes)
+    DispatchQueue.main.async { [weak self] in
+      self?.routeSink?(routes)
     }
   }
 
@@ -472,8 +639,11 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     remotePttActive = false
     remoteCommandTarget = commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
       guard let self = self else { return .commandFailed }
+      self.audioLock.lock()
       self.remotePttActive.toggle()
-      self.emitHeadsetPttEvent(type: self.remotePttActive ? "press" : "release")
+      let active = self.remotePttActive
+      self.audioLock.unlock()
+      self.emitHeadsetPttEvent(type: active ? "press" : "release")
       return .success
     }
   }
@@ -482,7 +652,9 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     guard let target = remoteCommandTarget else { return }
     MPRemoteCommandCenter.shared().togglePlayPauseCommand.removeTarget(target)
     remoteCommandTarget = nil
+    audioLock.lock()
     remotePttActive = false
+    audioLock.unlock()
   }
 
   private func emitHeadsetPttEvent(type: String) {
@@ -492,8 +664,8 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       "isRepeat": false,
       "timestampMs": Int(Date().timeIntervalSince1970 * 1000.0),
     ]
-    DispatchQueue.main.async {
-      self.hardwarePttSink?(payload)
+    DispatchQueue.main.async { [weak self] in
+      self?.hardwarePttSink?(payload)
     }
   }
 
@@ -520,6 +692,12 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       input.close()
       output.close()
     }
+    if input.streamStatus == .error {
+      throw input.streamError ?? NSError(domain: "VoiceAssistant", code: 5, userInfo: [NSLocalizedDescriptionKey: "Failed to open asset input stream."])
+    }
+    if output.streamStatus == .error {
+      throw output.streamError ?? NSError(domain: "VoiceAssistant", code: 6, userInfo: [NSLocalizedDescriptionKey: "Failed to open destination output stream."])
+    }
 
     let bufferSize = 1024 * 1024 // 1 MiB fixed buffer (zero-OOM).
     let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
@@ -528,12 +706,17 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     var hasher = SHA256()
     var totalBytes: Int64 = 0
 
-    while input.hasBytesAvailable {
+    while true {
       let read = input.read(buffer, maxLength: bufferSize)
       if read < 0 {
         throw input.streamError ?? NSError(domain: "VoiceAssistant", code: 5, userInfo: [NSLocalizedDescriptionKey: "Asset read error."])
       }
-      if read == 0 { break }
+      if read == 0 {
+        if input.streamStatus == .error {
+          throw input.streamError ?? NSError(domain: "VoiceAssistant", code: 5, userInfo: [NSLocalizedDescriptionKey: "Asset read error."])
+        }
+        break
+      }
       hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: read))
       var writtenTotal = 0
       while writtenTotal < read {
@@ -554,17 +737,28 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   }
 
   private func getOrCreateTelemetryKey(alias: String) throws -> String {
-    let query: [String: Any] = [
+    let baseQuery: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrAccount as String: alias,
       kSecAttrService as String: "com.voiceassistant.telemetry",
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitOne,
     ]
+    var readQuery = baseQuery
+    readQuery[kSecReturnData as String] = true
+    readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+
     var item: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    let status = SecItemCopyMatching(readQuery as CFDictionary, &item)
     if status == errSecSuccess, let data = item as? Data, let key = String(data: data, encoding: .utf8), !key.isEmpty {
       return key
+    }
+    // Fail fast on transient/locked Keychain errors instead of overwriting and
+    // permanently destroying the existing SQLCipher encryption key.
+    if status != errSecItemNotFound {
+      throw NSError(
+        domain: "VoiceAssistant",
+        code: Int(status),
+        userInfo: [NSLocalizedDescriptionKey: "Keychain read failed with OSStatus \(status)."]
+      )
     }
 
     var bytes = [UInt8](repeating: 0, count: 32)
@@ -575,17 +769,15 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     let hexKey = bytes.map { String(format: "%02x", $0) }.joined()
     let data = Data(hexKey.utf8)
 
-    let addQuery: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrAccount as String: alias,
-      kSecAttrService as String: "com.voiceassistant.telemetry",
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-      kSecValueData as String: data,
-    ]
-    SecItemDelete(addQuery as CFDictionary)
+    var addQuery = baseQuery
+    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    addQuery[kSecValueData as String] = data
+
+    // Use identifying attributes only when deleting any stale entry.
+    SecItemDelete(baseQuery as CFDictionary)
     let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
     guard addStatus == errSecSuccess else {
-      throw NSError(domain: "VoiceAssistant", code: Int(addStatus), userInfo: [NSLocalizedDescriptionKey: "SecItemAdd failed."])
+      throw NSError(domain: "VoiceAssistant", code: Int(addStatus), userInfo: [NSLocalizedDescriptionKey: "SecItemAdd failed with OSStatus \(addStatus)."])
     }
     return hexKey
   }

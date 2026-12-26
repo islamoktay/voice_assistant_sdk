@@ -8,7 +8,7 @@ interruptions, hardware headset PTT events, streaming asset extraction, and
 iOS Keychain-backed telemetry encryption keys.
   DESC
   s.homepage         = 'https://github.com/islamoktay/voice_assistant_sdk'
-  s.license          = { :file => '../../../LICENSE' }
+  s.license          = { :type => 'Apache-2.0', :text => 'Apache License 2.0' }
   s.author           = { 'voice_assistant_sdk' => 'maintainers@example.com' }
 
   s.source           = { :path => '.' }
@@ -17,6 +17,9 @@ iOS Keychain-backed telemetry encryption keys.
   s.platform         = :ios, '15.0'
   s.swift_version    = '5.0'
   s.frameworks       = 'AVFoundation', 'MediaPlayer', 'Security', 'CryptoKit'
+  s.resource_bundles = {
+    'voice_assistant_flutter_privacy' => ['Resources/PrivacyInfo.xcprivacy'],
+  }
 
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
 end

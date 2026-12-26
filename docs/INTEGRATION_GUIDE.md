@@ -37,6 +37,8 @@ dependencies:
 dependency_overrides:
   voice_assistant_core:
     path: ../voice_assistant_sdk/packages/voice_assistant_core
+  voice_assistant_flutter:
+    path: ../voice_assistant_sdk/packages/voice_assistant_flutter
 ```
 
 ```yaml
@@ -70,6 +72,11 @@ dependency_overrides:
     git:
       url: https://github.com/islamoktay/voice_assistant_sdk.git
       path: packages/voice_assistant_core
+      ref: main
+  voice_assistant_flutter:
+    git:
+      url: https://github.com/islamoktay/voice_assistant_sdk.git
+      path: packages/voice_assistant_flutter
       ref: main
 ```
 
@@ -237,11 +244,11 @@ ActionRegistry buildActionRegistry() {
         },
         'required': <String>['target'],
       },
-      // Tier-1 fast path (bypasses LLM completely).
+      // Tier-1 fast path (bypasses LLM completely). Note: use regex patterns
+      // with named capture groups when the tool has required fields; literal
+      // phrases emit empty args: {} (best for 0-argument actions).
       fastPathPatterns: <String>[
         r'^(?:open |go to )?(?<target>home|inventory|orders)$',
-        'open inventory',
-        'open orders',
       ],
     ),
     ActionSchema(
@@ -806,8 +813,12 @@ final wakeTrigger = WakeWordTrigger(
   controller: controller,
   engine: wakeEngine,
   config: wakeConfig,
-  audioSource: myWakeWordAudioStreamSource, // continuous 16 kHz PCM stream
+  audioSource: MethodChannelWakeWordAudioSource(), // continuous 16 kHz PCM stream
 );
+
+// When wiring PlatformAudioInputAdapter.beforeCaptureStart together with
+// WakeWordTrigger (which takes controller), declare `late WakeWordTrigger
+// wakeTrigger;` first and pass `beforeCaptureStart: () => wakeTrigger.releaseForPtt()`.
 
 // Wire to a user toggle (off by default in noisy cabins to save battery):
 // await wakeTrigger.start();
@@ -844,7 +855,7 @@ Both `PlatformAudioInputAdapter` (PTT) and `WakeWordTrigger` (when using `Routab
 let session = AVAudioSession.sharedInstance()
 try session.setCategory(
   .playAndRecord,
-  mode: .voiceChat,
+  mode: .voiceChat, // enables hardware AGC; VoiceAssistantFlutterPlugin uses .voiceChat when enableAgc=true and .measurement when false
   options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
 )
 if let btInput = session.availableInputs?.first(where: {

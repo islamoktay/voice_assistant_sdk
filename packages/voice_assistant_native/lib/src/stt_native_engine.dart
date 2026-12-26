@@ -443,13 +443,21 @@ final class WhisperCppLibraryResolver {
     final resolved = resolvePath(explicitPath: explicitPath);
     if (Platform.isIOS && explicitPath == null) {
       try {
-        return DynamicLibrary.process();
-      } catch (error) {
+        return DynamicLibrary.open('whisper.framework/whisper');
+      } catch (openError) {
+        try {
+          final process = DynamicLibrary.process();
+          if (process.providesSymbol('whisper_init_from_file_with_params')) {
+            return process;
+          }
+        } catch (_) {
+          // Fall through to typed error below.
+        }
         throw NativeEngineException(
           code: NativeEngineErrorCode.libraryNotFound,
-          message:
-              'Unable to access linked whisper.cpp symbols in iOS process.',
-          cause: error,
+          message: 'Failed to load whisper.framework/whisper or locate '
+              'whisper_init_from_file_with_params in the iOS process image.',
+          cause: openError,
         );
       }
     }

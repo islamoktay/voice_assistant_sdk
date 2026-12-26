@@ -8,7 +8,7 @@ for linking stock upstream llama.cpp on iOS without bundling model weights or
 precompiled binaries in git.
   DESC
   s.homepage         = 'https://github.com/islamoktay/voice_assistant_sdk'
-  s.license          = { :file => '../../../LICENSE' }
+  s.license          = { :type => 'Apache-2.0', :text => 'Apache License 2.0' }
   s.author           = { 'voice_assistant_sdk' => 'maintainers@example.com' }
 
   s.source           = { :path => '.' }
@@ -18,6 +18,9 @@ precompiled binaries in git.
   s.source_files     = 'Classes/page_size_check.c'
   s.public_header_files = []
   s.platform         = :ios, '15.0'
+  s.resource_bundles = {
+    'voice_assistant_native_privacy' => ['Resources/PrivacyInfo.xcprivacy'],
+  }
 
   # Auto-discover prebuilt dynamic xcframeworks dropped into ios/Frameworks/
   # (gitignored) by scripts/build_native_libs.sh --platform ios for zero-MDM

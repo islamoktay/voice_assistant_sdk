@@ -12,7 +12,7 @@ class VoiceRejectedRetryBar extends StatelessWidget {
   const VoiceRejectedRetryBar({
     required this.rawTranscript,
     required this.onRetry,
-    required this.onQuickEdit,
+    this.onQuickEdit,
     this.reason,
     this.message,
     this.retryLabel,
@@ -26,7 +26,7 @@ class VoiceRejectedRetryBar extends StatelessWidget {
   factory VoiceRejectedRetryBar.fromEvent({
     required VoiceRejected event,
     required VoidCallback onRetry,
-    required VoidCallback onQuickEdit,
+    VoidCallback? onQuickEdit,
     String? retryLabel,
     String? quickEditLabel,
     String? emptyTranscriptPlaceholder,
@@ -59,8 +59,9 @@ class VoiceRejectedRetryBar extends StatelessWidget {
   /// Callback invoked when the user taps the retry button.
   final VoidCallback onRetry;
 
-  /// Callback invoked when the user chooses the quick-edit fallback.
-  final VoidCallback onQuickEdit;
+  /// Optional callback invoked when the user chooses the quick-edit fallback.
+  /// When `null`, the quick-edit button is omitted.
+  final VoidCallback? onQuickEdit;
 
   /// Optional override label for the retry action button.
   final String? retryLabel;
@@ -150,19 +151,20 @@ class VoiceRejectedRetryBar extends StatelessWidget {
                 runSpacing: 8,
                 alignment: WrapAlignment.end,
                 children: <Widget>[
-                  Semantics(
-                    hint: strings.quickEditHint,
-                    child: OutlinedButton.icon(
-                      onPressed: onQuickEdit,
-                      icon: const Icon(Icons.edit_outlined, size: 18),
-                      label: Text(quickEditLabel ?? strings.quickEditLabel),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: colorScheme.onErrorContainer,
-                        side: BorderSide(color: colorScheme.onErrorContainer),
-                        minimumSize: const Size(48, 48),
+                  if (onQuickEdit != null)
+                    Semantics(
+                      hint: strings.quickEditHint,
+                      child: OutlinedButton.icon(
+                        onPressed: onQuickEdit,
+                        icon: const Icon(Icons.edit_outlined, size: 18),
+                        label: Text(quickEditLabel ?? strings.quickEditLabel),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: colorScheme.onErrorContainer,
+                          side: BorderSide(color: colorScheme.onErrorContainer),
+                          minimumSize: const Size(48, 48),
+                        ),
                       ),
                     ),
-                  ),
                   Semantics(
                     hint: strings.retryHint,
                     child: FilledButton.icon(

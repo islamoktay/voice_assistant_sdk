@@ -22,8 +22,14 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
   }
 
   deinit {
-    dbQueue.sync {
-      closeDatabase()
+    // No external strong references remain during deinit; close directly
+    // without dbQueue.sync to avoid crashing if released on dbQueue.
+    closeDatabase()
+  }
+
+  public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+    dbQueue.async { [weak self] in
+      self?.closeDatabase()
     }
   }
 
@@ -36,7 +42,13 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
         result(FlutterError(code: "INVALID_ARGS", message: "path and key are required.", details: nil))
         return
       }
-      dbQueue.async {
+      dbQueue.async { [weak self] in
+        guard let self = self else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DISPOSED", message: "SQLCipher plugin detached.", details: nil))
+          }
+          return
+        }
         do {
           try self.openDatabase(path: path, key: key)
           DispatchQueue.main.async { result(nil) }
@@ -52,7 +64,13 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
         return
       }
       let params = args?["arguments"] as? [Any?] ?? []
-      dbQueue.async {
+      dbQueue.async { [weak self] in
+        guard let self = self else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DISPOSED", message: "SQLCipher plugin detached.", details: nil))
+          }
+          return
+        }
         do {
           try self.executeSql(sql: sql, arguments: params)
           DispatchQueue.main.async { result(nil) }
@@ -68,7 +86,13 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
         return
       }
       let params = args?["arguments"] as? [Any?] ?? []
-      dbQueue.async {
+      dbQueue.async { [weak self] in
+        guard let self = self else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DISPOSED", message: "SQLCipher plugin detached.", details: nil))
+          }
+          return
+        }
         do {
           let rows = try self.querySql(sql: sql, arguments: params)
           DispatchQueue.main.async { result(rows) }
@@ -79,8 +103,8 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
         }
       }
     case "close":
-      dbQueue.async {
-        self.closeDatabase()
+      dbQueue.async { [weak self] in
+        self?.closeDatabase()
         DispatchQueue.main.async { result(nil) }
       }
     default:
@@ -110,6 +134,13 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
       let msg = String(cString: sqlite3_errmsg(opened))
       sqlite3_close(opened)
       throw NSError(domain: "VoiceAssistantSqlCipher", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+    // Fail fast if the encryption key does not decrypt the database header.
+    let verifyStatus = sqlite3_exec(opened, "SELECT count(*) FROM sqlite_master;", nil, nil, nil)
+    if verifyStatus != SQLITE_OK {
+      let msg = String(cString: sqlite3_errmsg(opened))
+      sqlite3_close(opened)
+      throw NSError(domain: "VoiceAssistantSqlCipher", code: 7, userInfo: [NSLocalizedDescriptionKey: "Failed to verify SQLCipher key: \(msg)"])
     }
     db = opened
   }

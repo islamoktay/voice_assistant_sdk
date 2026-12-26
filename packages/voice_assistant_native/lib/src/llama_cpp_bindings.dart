@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -528,12 +529,21 @@ final class LlamaCppLibraryResolver {
     final resolved = resolvePath(explicitPath: explicitPath);
     if (Platform.isIOS && explicitPath == null) {
       try {
-        return DynamicLibrary.process();
-      } catch (error) {
+        return DynamicLibrary.open('llama.framework/llama');
+      } catch (openError) {
+        try {
+          final process = DynamicLibrary.process();
+          if (process.providesSymbol('llama_backend_init')) {
+            return process;
+          }
+        } catch (_) {
+          // Fall through to typed error below.
+        }
         throw NativeEngineException(
           code: NativeEngineErrorCode.libraryNotFound,
-          message: 'Unable to access linked llama.cpp symbols in iOS process.',
-          cause: error,
+          message: 'Failed to load llama.framework/llama or locate '
+              'llama_backend_init in the iOS process image.',
+          cause: openError,
         );
       }
     }
@@ -973,8 +983,13 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
             _LlamaSetAdaptersLoraDart>('llama_set_adapters_lora')
         : null;
 
-    _backendInit();
+    if (!_backendInitialized) {
+      _backendInit();
+      _backendInitialized = true;
+    }
   }
+
+  static bool _backendInitialized = false;
 
   final PosixPageCacheHelper _pageCacheHelper;
 
@@ -1340,8 +1355,10 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
 
       var generatedCount = 0;
       var cancelled = false;
+      final remainingCtx = _maxContextTokens - nPromptTokens;
+      final maxGenerateTokens = math.min(request.maxTokens, remainingCtx);
 
-      for (var i = 0; i < request.maxTokens; i++) {
+      for (var i = 0; i < maxGenerateTokens; i++) {
         if (isCancelled()) {
           cancelled = true;
           break;
@@ -1476,6 +1493,8 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
     }
     _disposed = true;
     unload();
-    _backendFree();
+    // Intentionally do not call _backendFree() because backend state is
+    // process-global and may still be used by STT/VAD or a recreated engine.
+    final _ = _backendFree;
   }
 }

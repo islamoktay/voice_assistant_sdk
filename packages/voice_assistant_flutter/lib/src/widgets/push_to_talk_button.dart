@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../voice_assistant_controller.dart';
 import 'voice_assistant_strings.dart';
@@ -39,13 +40,101 @@ class PushToTalkButton extends StatefulWidget {
 
 class _PushToTalkButtonState extends State<PushToTalkButton> {
   int? _activePointerId;
+  bool _keyboardHeld = false;
 
   @override
   void didUpdateWidget(covariant PushToTalkButton oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.controller, widget.controller)) {
-      _activePointerId = null;
+      if (_activePointerId != null || _keyboardHeld) {
+        _activePointerId = null;
+        _keyboardHeld = false;
+        final oldController = oldWidget.controller;
+        unawaited(
+          Future<void>.sync(oldController.stopPtt).catchError(
+            (Object error, StackTrace stackTrace) {
+              oldController.onError?.call(error, stackTrace);
+            },
+          ),
+        );
+      }
     }
+  }
+
+  @override
+  void dispose() {
+    if (_activePointerId != null || _keyboardHeld) {
+      _activePointerId = null;
+      _keyboardHeld = false;
+      final controller = widget.controller;
+      unawaited(
+        Future<void>.sync(controller.stopPtt).catchError(
+          (Object error, StackTrace stackTrace) {
+            controller.onError?.call(error, stackTrace);
+          },
+        ),
+      );
+    }
+    super.dispose();
+  }
+
+  void _handleSemanticToggle() {
+    final controller = widget.controller;
+    if (controller.isListening) {
+      unawaited(
+        Future<void>.sync(controller.stopPtt).catchError(
+          (Object error, StackTrace stackTrace) {
+            controller.onError?.call(error, stackTrace);
+          },
+        ),
+      );
+    } else if (controller.canStartPtt) {
+      unawaited(
+        Future<void>.sync(controller.startPtt).catchError(
+          (Object error, StackTrace stackTrace) {
+            controller.onError?.call(error, stackTrace);
+          },
+        ),
+      );
+    }
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode _, KeyEvent event) {
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.space && key != LogicalKeyboardKey.enter) {
+      return KeyEventResult.ignored;
+    }
+    final controller = widget.controller;
+    if (event is KeyDownEvent) {
+      if (_keyboardHeld || !controller.canStartPtt) {
+        return KeyEventResult.handled;
+      }
+      _keyboardHeld = true;
+      unawaited(
+        Future<void>.sync(controller.startPtt).catchError(
+          (Object error, StackTrace stackTrace) {
+            _keyboardHeld = false;
+            controller.onError?.call(error, stackTrace);
+          },
+        ),
+      );
+      return KeyEventResult.handled;
+    }
+    if (event is KeyRepeatEvent) {
+      return KeyEventResult.handled;
+    }
+    if (event is KeyUpEvent && _keyboardHeld) {
+      _keyboardHeld = false;
+      unawaited(
+        Future<void>.sync(controller.stopPtt).catchError(
+          (Object error, StackTrace stackTrace) {
+            controller.onError?.call(error, stackTrace);
+          },
+        ),
+      );
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _handlePointerDown(PointerDownEvent event) {
@@ -136,25 +225,29 @@ class _PushToTalkButtonState extends State<PushToTalkButton> {
           );
         }
 
-        return Semantics(
-          button: true,
-          enabled: enabled,
-          label: widget.semanticLabel ?? widget.strings.pttSemanticLabel,
-          hint: hint,
-          child: Listener(
-            behavior: HitTestBehavior.opaque,
-            onPointerDown: _handlePointerDown,
-            onPointerUp: (event) => _handlePointerRelease(event.pointer),
-            onPointerCancel: (event) => _handlePointerRelease(event.pointer),
-            child: Container(
-              width: widget.size,
-              height: widget.size,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: backgroundColor,
+        return Focus(
+          onKeyEvent: _handleKeyEvent,
+          child: Semantics(
+            button: true,
+            enabled: enabled,
+            label: widget.semanticLabel ?? widget.strings.pttSemanticLabel,
+            hint: hint,
+            onTap: enabled ? _handleSemanticToggle : null,
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: _handlePointerDown,
+              onPointerUp: (event) => _handlePointerRelease(event.pointer),
+              onPointerCancel: (event) => _handlePointerRelease(event.pointer),
+              child: Container(
+                width: widget.size,
+                height: widget.size,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: backgroundColor,
+                ),
+                alignment: Alignment.center,
+                child: child,
               ),
-              alignment: Alignment.center,
-              child: child,
             ),
           ),
         );

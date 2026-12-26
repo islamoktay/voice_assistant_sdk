@@ -228,6 +228,7 @@ class VoiceAssistantSdk {
       return;
     }
 
+    var loadFailureRecorded = false;
     try {
       emitVoiceLog(
         logger,
@@ -270,6 +271,7 @@ class VoiceAssistantSdk {
         if (_state == VoiceSessionState.disposed) {
           rethrow;
         }
+        loadFailureRecorded = true;
         final rollback =
             await rollbackWatchdog?.recordLoadFailure(cause: error);
         if (_state == VoiceSessionState.disposed) {
@@ -296,6 +298,7 @@ class VoiceAssistantSdk {
           }
         }
         _resolvedModels = refreshed;
+        loadFailureRecorded = false;
         await rollbackWatchdog?.beginLoadAttempt();
         await _loadVadAndStt(refreshed);
         if (_state == VoiceSessionState.disposed) {
@@ -329,7 +332,9 @@ class VoiceAssistantSdk {
         stackTrace: stackTrace,
       );
       if (_state != VoiceSessionState.disposed) {
-        await rollbackWatchdog?.recordLoadFailure(cause: error);
+        if (!loadFailureRecorded) {
+          await rollbackWatchdog?.recordLoadFailure(cause: error);
+        }
         if (_state != VoiceSessionState.disposed) {
           _setState(VoiceSessionState.error);
         }
@@ -381,6 +386,7 @@ class VoiceAssistantSdk {
       await llm.unload();
     }
 
+    var loadFailureRecorded = false;
     try {
       final resolved = await modelProvider.resolvePaths();
       if (_state == VoiceSessionState.disposed) {
@@ -399,21 +405,46 @@ class VoiceAssistantSdk {
 
       await rollbackWatchdog?.beginLoadAttempt();
       try {
-        final vad = vadEngine;
-        final vadPath = resolved.vadModelPath;
-        if (vad != null && vadPath != null) {
-          await vad.load(vadPath);
+        await _loadVadAndStt(resolved);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+      } catch (error) {
+        if (_state == VoiceSessionState.disposed) {
+          rethrow;
+        }
+        loadFailureRecorded = true;
+        final rollback =
+            await rollbackWatchdog?.recordLoadFailure(cause: error);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+        if (rollback == null || !rollback.reverted) {
+          rethrow;
+        }
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'VoiceAssistantSdk',
+          message: 'Retrying model reload after rollback revert',
+        );
+        final refreshed = await modelProvider.resolvePaths();
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+        if (validateModelFiles) {
+          final validator = modelFileValidator ?? _defaultValidateModelFiles;
+          await validator(refreshed);
           if (_state == VoiceSessionState.disposed) {
             return;
           }
         }
-
-        final stt = sttEngine;
-        if (stt != null) {
-          await stt.load(resolved.sttModelPath, config: config);
-          if (_state == VoiceSessionState.disposed) {
-            return;
-          }
+        _resolvedModels = refreshed;
+        loadFailureRecorded = false;
+        await rollbackWatchdog?.beginLoadAttempt();
+        await _loadVadAndStt(refreshed);
+        if (_state == VoiceSessionState.disposed) {
+          return;
         }
       } finally {
         if (_state != VoiceSessionState.disposed) {
@@ -438,7 +469,9 @@ class VoiceAssistantSdk {
         stackTrace: stackTrace,
       );
       if (_state != VoiceSessionState.disposed) {
-        await rollbackWatchdog?.recordLoadFailure(cause: error);
+        if (!loadFailureRecorded) {
+          await rollbackWatchdog?.recordLoadFailure(cause: error);
+        }
         if (_state != VoiceSessionState.disposed) {
           _setState(VoiceSessionState.error);
         }
@@ -914,8 +947,8 @@ class VoiceAssistantSdk {
       id: deltaId,
       module: module,
       redactedTranscript: redacted,
-      predictedAction: _deepFreezeMap(predictedAction),
-      actualAction: _deepFreezeMap(actualAction),
+      predictedAction: _redactAndFreezeMap(predictedAction),
+      actualAction: _redactAndFreezeMap(actualAction),
       deltaType: deltaType,
       recordedAt: timestamp,
     );
@@ -1021,10 +1054,32 @@ class VoiceAssistantSdk {
     final vad = vadEngine;
     if (vad != null) {
       final vadSw = Stopwatch()..start();
-      speechSamples = await vad.trimSilence(
-        samples,
-        sampleRateHz: sampleRateHz,
-      );
+      try {
+        speechSamples = await vad.trimSilence(
+          samples,
+          sampleRateHz: sampleRateHz,
+        );
+      } catch (error, stackTrace) {
+        if (isStale()) {
+          return;
+        }
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.error,
+          component: 'VoiceAssistantSdk',
+          message: 'VAD trimSilence failed',
+          fields: <String, Object?>{'requestId': requestId},
+          error: error,
+          stackTrace: stackTrace,
+        );
+        _rejectIfCurrent(
+          requestId,
+          reason: VoiceRejectionReason.unrecognized,
+          rawTranscript: '',
+          message: 'Voice activity detection failed: $error',
+        );
+        return;
+      }
       vadSw.stop();
       vadDuration = vadSw.elapsed;
       emitVoiceLog(
@@ -1054,11 +1109,34 @@ class VoiceAssistantSdk {
     }
 
     final sttSw = Stopwatch()..start();
-    final transcription = await stt.transcribe(
-      speechSamples,
-      sampleRateHz: sampleRateHz,
-      forcedLanguage: config.forcedLanguage,
-    );
+    final SttTranscription transcription;
+    try {
+      transcription = await stt.transcribe(
+        speechSamples,
+        sampleRateHz: sampleRateHz,
+        forcedLanguage: config.forcedLanguage,
+      );
+    } catch (error, stackTrace) {
+      if (isStale()) {
+        return;
+      }
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.error,
+        component: 'VoiceAssistantSdk',
+        message: 'STT transcription failed',
+        fields: <String, Object?>{'requestId': requestId},
+        error: error,
+        stackTrace: stackTrace,
+      );
+      _rejectIfCurrent(
+        requestId,
+        reason: VoiceRejectionReason.unrecognized,
+        rawTranscript: '',
+        message: 'Speech transcription failed: $error',
+      );
+      return;
+    }
     sttSw.stop();
     final sttDuration = sttSw.elapsed;
     if (isStale()) {
@@ -1241,13 +1319,36 @@ class VoiceAssistantSdk {
       disableThinkingMode: config.disableThinkingMode,
     );
 
-    final generation = await llm.generate(
-      LlmGenerationRequest(
-        prompt: prompt,
-        grammarGbnf: compiledGrammar.gbnf,
-        maxTokens: config.maxOutputTokens,
-      ),
-    );
+    final LlmGenerationResult generation;
+    try {
+      generation = await llm.generate(
+        LlmGenerationRequest(
+          prompt: prompt,
+          grammarGbnf: compiledGrammar.gbnf,
+          maxTokens: config.maxOutputTokens,
+        ),
+      );
+    } catch (error, stackTrace) {
+      if (isStale()) {
+        return;
+      }
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.error,
+        component: 'VoiceAssistantSdk',
+        message: 'LLM generation failed',
+        fields: <String, Object?>{'requestId': requestId},
+        error: error,
+        stackTrace: stackTrace,
+      );
+      _rejectIfCurrent(
+        requestId,
+        reason: VoiceRejectionReason.unrecognized,
+        rawTranscript: rawTranscript,
+        message: 'Language model inference failed: $error',
+      );
+      return;
+    }
     llmSw.stop();
     final llmDuration = llmSw.elapsed;
     if (isStale()) {
@@ -2200,6 +2301,27 @@ class VoiceAssistantSdk {
     }
     if (value is List<Object?>) {
       return value.map(_deepCopyValue).toList(growable: true);
+    }
+    return value;
+  }
+
+  Map<String, Object?> _redactAndFreezeMap(Map<Object?, Object?> source) {
+    final frozen = <String, Object?>{};
+    for (final entry in source.entries) {
+      frozen['${entry.key}'] = _redactAndFreezeValue(entry.value);
+    }
+    return Map<String, Object?>.unmodifiable(frozen);
+  }
+
+  Object? _redactAndFreezeValue(Object? value) {
+    if (value is String) {
+      return piiRedactor.redact(value);
+    }
+    if (value is Map<Object?, Object?>) {
+      return _redactAndFreezeMap(value);
+    }
+    if (value is List<Object?>) {
+      return List<Object?>.unmodifiable(value.map(_redactAndFreezeValue));
     }
     return value;
   }

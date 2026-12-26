@@ -384,6 +384,7 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
   bool _stopRequestedWhileStarting = false;
   bool _abortRequested = false;
   bool _disposed = false;
+  Future<void> _routeUpdateTail = Future<void>.value();
 
   /// Currently selected input route.
   AudioInputRoute get currentRoute => _currentRoute;
@@ -616,14 +617,33 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
       return;
     }
 
+    // Claim the stopping transition synchronously BEFORE awaiting haptics so
+    // a concurrent user release cannot finish the session and cause a second
+    // empty AudioCaptureMaxDuration event.
+    _isStopping = true;
+    _isCapturing = false;
+    _cancelMaxDurationTimer();
+    _captureStartedAt = null;
+
     if (config.enableHapticFeedback) {
       await _safeHapticFeedback();
     }
 
-    final samples = await _finishCapture(
-      expectedGeneration: generation,
-      enforceMinDuration: false,
-    );
+    final Int16List samples;
+    try {
+      if (_disposed || generation != _sessionGeneration) {
+        await _safeAbortBackend();
+        return;
+      }
+      final rawSamples = await backend.stopRecording();
+      if (_disposed || generation != _sessionGeneration) {
+        return;
+      }
+      samples = _applyClippingProtection(rawSamples);
+    } finally {
+      _isStopping = false;
+    }
+
     if (_disposed || generation != _sessionGeneration) {
       return;
     }
@@ -659,7 +679,10 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
       return;
     }
 
-    unawaited(_applyRouteUpdate(availableRoutes));
+    final snapshot = List<AudioInputRoute>.unmodifiable(availableRoutes);
+    _routeUpdateTail = _routeUpdateTail
+        .then((_) => _applyRouteUpdate(snapshot))
+        .catchError((Object _, StackTrace __) {});
   }
 
   Future<void> _applyRouteUpdate(List<AudioInputRoute> availableRoutes) async {

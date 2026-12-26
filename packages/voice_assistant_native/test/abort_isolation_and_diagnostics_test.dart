@@ -63,6 +63,81 @@ class _SlowOrFastFakeLlmDriver implements NativeLlmDriver {
 NativeLlmDriver _createSlowOrFastDriver(String? _) =>
     _SlowOrFastFakeLlmDriver();
 
+class _FakeSttDriver implements NativeSttDriver {
+  bool _loaded = false;
+
+  @override
+  bool get isLoaded => _loaded;
+
+  @override
+  void load(String modelPath, VoiceRuntimeConfig config) {
+    _loaded = true;
+  }
+
+  @override
+  NativeSttOutput transcribe(
+    Int16List pcm, {
+    required int sampleRateHz,
+    String? forcedLanguage,
+    required bool Function() isCancelled,
+    int abortFlagAddress = 0,
+  }) =>
+      NativeSttOutput(
+        text: isCancelled() ? '' : 'hello',
+        duration: const Duration(milliseconds: 2),
+        cancelled: isCancelled(),
+      );
+
+  @override
+  void unload() {
+    _loaded = false;
+  }
+
+  @override
+  void dispose() {
+    _loaded = false;
+  }
+}
+
+class _FakeVadDriver implements NativeVadDriver {
+  bool _loaded = false;
+
+  @override
+  bool get isLoaded => _loaded;
+
+  @override
+  void load(String modelPath, {Map<String, Object?> options = const {}}) {
+    _loaded = true;
+  }
+
+  @override
+  NativeVadOutput trimSilence(
+    Int16List pcm, {
+    required int sampleRateHz,
+    required bool enableNoiseSuppression,
+    required bool Function() isCancelled,
+    int abortFlagAddress = 0,
+  }) =>
+      NativeVadOutput(
+        pcm: isCancelled() ? Int16List(0) : pcm,
+        duration: const Duration(milliseconds: 2),
+        cancelled: isCancelled(),
+      );
+
+  @override
+  void unload() {
+    _loaded = false;
+  }
+
+  @override
+  void dispose() {
+    _loaded = false;
+  }
+}
+
+NativeSttDriver _createFakeSttDriver(String? _) => _FakeSttDriver();
+NativeVadDriver _createFakeVadDriver(String? _) => _FakeVadDriver();
+
 void main() {
   test('NativeWorkerIsolate isolates per-request abort flags across timeouts',
       () async {
@@ -137,5 +212,52 @@ void main() {
       convertPcm16ToFloat32(Int16List.fromList(<int>[0, 16384, -16384])).length,
       3,
     );
+  });
+
+  test(
+      'requestAbort and unload do not poison subsequent VAD/STT/LLM calls on shared worker',
+      () async {
+    final bundle = await NativeEngineBundle.create(
+      includeVad: true,
+      validateModelFiles: false,
+      llamaDriverFactory: _createSlowOrFastDriver,
+      sttDriverFactory: _createFakeSttDriver,
+      vadDriverFactory: _createFakeVadDriver,
+    );
+    addTearDown(bundle.dispose);
+
+    await bundle.vadEngine!.load('/virtual/vad.bin');
+    await bundle.sttEngine.load('/virtual/stt.bin');
+    await bundle.llmEngine.load(
+      const ModelBundlePaths(
+        sttModelPath: '/virtual/stt.bin',
+        llmModelPath: '/virtual/llm.gguf',
+        vadModelPath: '/virtual/vad.bin',
+      ),
+      VoiceRuntimeConfig.defaults,
+    );
+
+    // Simulate idle unload + global requestAbort (e.g., screen switch or timer).
+    await bundle.llmEngine.unload();
+    bundle.worker.requestAbort();
+
+    // VAD and STT remain loaded and must NOT be poisoned.
+    final trimmed = await bundle.vadEngine!.trimSilence(Int16List(1600));
+    expect(trimmed.length, 1600);
+    final stt = await bundle.sttEngine.transcribe(Int16List(1600));
+    expect(stt.text, 'hello');
+
+    // Reloaded LLM must also succeed cleanly.
+    await bundle.llmEngine.load(
+      const ModelBundlePaths(
+        sttModelPath: '/virtual/stt.bin',
+        llmModelPath: '/virtual/llm.gguf',
+      ),
+      VoiceRuntimeConfig.defaults,
+    );
+    final gen = await bundle.llmEngine.generate(
+      const LlmGenerationRequest(prompt: 'AFTER_UNLOAD'),
+    );
+    expect(gen.text, 'OK:AFTER_UNLOAD');
   });
 }

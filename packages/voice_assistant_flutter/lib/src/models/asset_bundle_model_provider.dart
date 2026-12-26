@@ -366,6 +366,19 @@ class AssetBundleModelProvider implements ModelProvider {
     try {
       // Zero-OOM native streaming path on Android/iOS (or explicit fileExtractor).
       final explicitExtractor = fileExtractor;
+      if (explicitExtractor == null &&
+          _assetBundle != null &&
+          usePlatformStreamingExtractor &&
+          (Platform.isAndroid || Platform.isIOS)) {
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'AssetBundleModelProvider',
+          message:
+              'Custom assetBundle bypasses zero-OOM native streaming extraction',
+          fields: <String, Object?>{'assetKey': item.assetKey},
+        );
+      }
       final useNativeDefault = explicitExtractor == null &&
           streamLoader == null &&
           _assetBundle == null &&
@@ -385,6 +398,15 @@ class AssetBundleModelProvider implements ModelProvider {
               'assetKey': item.assetKey,
               'fileName': item.fileName,
             },
+          );
+          onProgress?.call(
+            ModelProvisioningProgress(
+              artifactName: item.fileName,
+              completedFiles: completedFiles,
+              totalFiles: totalFiles,
+              bytesWritten: 0,
+              totalBytes: totalBytes,
+            ),
           );
           final result = await activeExtractor(
             assetKey: item.assetKey,

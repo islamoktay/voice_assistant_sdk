@@ -1,0 +1,44 @@
+PODS:
+  - Flutter (1.0.0)
+  - SQLCipher (4.10.0):
+    - SQLCipher/standard (= 4.10.0)
+  - SQLCipher/common (4.10.0)
+  - SQLCipher/standard (4.10.0):
+    - SQLCipher/common
+  - voice_assistant_flutter (0.1.0):
+    - Flutter
+  - voice_assistant_native (0.1.0)
+  - voice_assistant_sqlcipher (0.1.0):
+    - Flutter
+    - SQLCipher (~> 4.6)
+
+DEPENDENCIES:
+  - Flutter (from `Flutter`)
+  - voice_assistant_flutter (from `.symlinks/plugins/voice_assistant_flutter/ios`)
+  - voice_assistant_native (from `.symlinks/plugins/voice_assistant_native/ios`)
+  - voice_assistant_sqlcipher (from `.symlinks/plugins/voice_assistant_sqlcipher/ios`)
+
+SPEC REPOS:
+  trunk:
+    - SQLCipher
+
+EXTERNAL SOURCES:
+  Flutter:
+    :path: Flutter
+  voice_assistant_flutter:
+    :path: ".symlinks/plugins/voice_assistant_flutter/ios"
+  voice_assistant_native:
+    :path: ".symlinks/plugins/voice_assistant_native/ios"
+  voice_assistant_sqlcipher:
+    :path: ".symlinks/plugins/voice_assistant_sqlcipher/ios"
+
+SPEC CHECKSUMS:
+  Flutter: e0871f40cf51350855a761d2e70bf5af5b9b5de7
+  SQLCipher: eb79c64049cb002b4e9fcb30edb7979bf4706dfc
+  voice_assistant_flutter: e7a03cc73a7af5521f90cfd30f5dcd6225c95b6e
+  voice_assistant_native: 8b1d034dbd44c2371cf3d90ab5265274d895bec4
+  voice_assistant_sqlcipher: 0a4e3aa889f6182085d216b357e06472cc1f700b
+
+PODFILE CHECKSUM: 9c46fd01abff66081b39f5fa5767b3f1d0b11d76
+
+COCOAPODS: 1.16.2

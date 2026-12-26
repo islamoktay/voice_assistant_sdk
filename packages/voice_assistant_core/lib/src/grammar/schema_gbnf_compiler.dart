@@ -1181,16 +1181,34 @@ class _RegexToGbnfTranslator {
     _index++; // consume '['
     final buffer = StringBuffer('[');
 
+    var isNegated = false;
     if (_index < _pattern.length && _pattern[_index] == '^') {
+      isNegated = true;
       buffer.write('^');
       _index++;
     }
 
     var hasContent = false;
+    var hasQuote = false;
+    var hasBackslash = false;
+    var hasControlRange = false;
     while (_index < _pattern.length) {
       final ch = _pattern[_index];
       if (ch == ']' && hasContent) {
         _index++;
+        // Ensure negated character classes never emit unescaped quotes,
+        // backslashes, or JSON control characters that would break JSON syntax.
+        if (isNegated) {
+          if (!hasQuote) {
+            buffer.write(r'\"');
+          }
+          if (!hasBackslash) {
+            buffer.write(r'\\');
+          }
+          if (!hasControlRange) {
+            buffer.write(r'\x00-\x1F');
+          }
+        }
         buffer.write(']');
         return buffer.toString();
       }
@@ -1214,6 +1232,14 @@ class _RegexToGbnfTranslator {
         } else if (next == 'w') {
           buffer.write('A-Za-z0-9_');
         } else {
+          if (next == '"') {
+            hasQuote = true;
+          } else if (next == r'\') {
+            hasBackslash = true;
+          } else if (next == 'x' &&
+              _pattern.substring(_index).startsWith(r'\x00-\x1F')) {
+            hasControlRange = true;
+          }
           buffer
             ..write(r'\')
             ..write(next);
@@ -1223,6 +1249,7 @@ class _RegexToGbnfTranslator {
         continue;
       }
       if (ch == '"') {
+        hasQuote = true;
         buffer.write(r'\"');
       } else {
         buffer.write(ch);

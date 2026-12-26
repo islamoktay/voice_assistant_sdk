@@ -102,7 +102,8 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: 'Disambiguation needed for $displayField. $resolvedPrompt',
+      label:
+          '${strings.disambiguationSemanticPrefix} $displayField. $resolvedPrompt',
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
@@ -196,7 +197,7 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
         ? '${candidate.displayLabel} ($percent%)'
         : candidate.displayLabel;
     final semanticLabel = showConfidence
-        ? '${candidate.displayLabel}, $percent percent confidence'
+        ? strings.formatConfidenceSemantic(candidate.displayLabel, percent)
         : candidate.displayLabel;
 
     return Semantics(

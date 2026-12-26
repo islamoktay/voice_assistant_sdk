@@ -70,6 +70,8 @@ class VoiceAssistantFlutterPlugin :
     private const val DEFAULT_KEY_ALIAS = "voice_assistant_telemetry_key_v1"
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val keystoreLock = Any()
+
     @Volatile
     private var hardwarePttSink: EventChannel.EventSink? = null
 
@@ -98,7 +100,7 @@ class VoiceAssistantFlutterPlugin :
       }
       val type = when (event.action) {
         KeyEvent.ACTION_DOWN -> "press"
-        KeyEvent.ACTION_UP -> "release"
+        KeyEvent.ACTION_UP -> if (event.isCanceled) "cancel" else "release"
         else -> return false
       }
       val source = when (event.keyCode) {
@@ -116,8 +118,10 @@ class VoiceAssistantFlutterPlugin :
         "keyCode" to event.keyCode,
         "timestampMs" to System.currentTimeMillis(),
       )
-      val sink = hardwarePttSink ?: return false
-      mainHandler.post { sink.success(payload) }
+      if (hardwarePttSink == null) {
+        return false
+      }
+      mainHandler.post { hardwarePttSink?.success(payload) }
       return true
     }
   }
@@ -135,23 +139,30 @@ class VoiceAssistantFlutterPlugin :
   private var currentActivity: Activity? = null
   private var pendingPermissionResult: MethodChannel.Result? = null
 
+  @Volatile
   private var routeSink: EventChannel.EventSink? = null
+  @Volatile
   private var interruptionSink: EventChannel.EventSink? = null
+  @Volatile
   private var frameSink: EventChannel.EventSink? = null
-  private var ownsHardwarePttSink = false
+  private var myHardwarePttSink: EventChannel.EventSink? = null
 
+  // Single serial executor for all AudioRecord lifecycle operations, routing
+  // changes, asset extraction, and Keystore calls so start/stop/abort/stream
+  // never race across threads and the Android UI thread is never blocked.
   private val ioExecutor = Executors.newSingleThreadExecutor()
-  private val recordingLock = Any()
-  private var recordingThread: Thread? = null
-  private var streamingThread: Thread? = null
   private val isRecording = AtomicBoolean(false)
   private val isStreaming = AtomicBoolean(false)
+  private var recordingThread: Thread? = null
+  private var streamingThread: Thread? = null
   private var activeRecorder: AudioRecord? = null
   private var activeStreamRecorder: AudioRecord? = null
   private var activeAgc: AutomaticGainControl? = null
   private var recordedPcmBytes: ByteArrayOutputStream? = null
   private var audioFocusRequest: AudioFocusRequest? = null
   private var previousAudioMode: Int? = null
+  @Volatile
+  private var selectedRoute: String = "builtInMic"
 
   private val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
     when (focusChange) {
@@ -217,22 +228,24 @@ class VoiceAssistantFlutterPlugin :
 
       override fun onCancel(arguments: Any?) {
         frameSink = null
-        stopFrameStream()
+        if (!ioExecutor.isShutdown) {
+          ioExecutor.execute { stopFrameStreamLocked() }
+        }
       }
     })
 
     hardwarePttChannel = EventChannel(binding.binaryMessenger, HARDWARE_PTT_CHANNEL)
     hardwarePttChannel.setStreamHandler(object : EventChannel.StreamHandler {
       override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        myHardwarePttSink = events
         hardwarePttSink = events
-        ownsHardwarePttSink = true
       }
 
       override fun onCancel(arguments: Any?) {
-        if (ownsHardwarePttSink) {
+        if (hardwarePttSink === myHardwarePttSink) {
           hardwarePttSink = null
-          ownsHardwarePttSink = false
         }
+        myHardwarePttSink = null
       }
     })
   }
@@ -243,20 +256,25 @@ class VoiceAssistantFlutterPlugin :
     interruptionChannel.setStreamHandler(null)
     frameChannel.setStreamHandler(null)
     hardwarePttChannel.setStreamHandler(null)
-    if (ownsHardwarePttSink) {
+    if (hardwarePttSink === myHardwarePttSink) {
       hardwarePttSink = null
-      ownsHardwarePttSink = false
     }
-    abortRecording()
-    stopFrameStream()
-    restoreAudioModeAndRouting()
+    myHardwarePttSink = null
+    routeSink = null
+    interruptionSink = null
+    frameSink = null
+    resolvePendingPermission("denied")
     try {
       audioManager.unregisterAudioDeviceCallback(deviceCallback)
     } catch (_: Exception) {
       // Ignore if never registered.
     }
-    pendingPermissionResult = null
-    ioExecutor.shutdownNow()
+    ioExecutor.execute {
+      abortRecordingLocked()
+      stopFrameStreamLocked()
+      restoreAudioModeAndRoutingIfIdle()
+    }
+    ioExecutor.shutdown()
   }
 
   // ---------------------------------------------------------------------------
@@ -283,6 +301,7 @@ class VoiceAssistantFlutterPlugin :
     activityBinding?.removeRequestPermissionsResultListener(this)
     activityBinding = null
     currentActivity = null
+    resolvePendingPermission("denied")
   }
 
   override fun onRequestPermissionsResult(
@@ -309,6 +328,12 @@ class VoiceAssistantFlutterPlugin :
     return true
   }
 
+  private fun resolvePendingPermission(status: String) {
+    val pending = pendingPermissionResult ?: return
+    pendingPermissionResult = null
+    mainHandler.post { pending.success(status) }
+  }
+
   // ---------------------------------------------------------------------------
   // MethodChannel Handler
   // ---------------------------------------------------------------------------
@@ -329,44 +354,70 @@ class VoiceAssistantFlutterPlugin :
       "getAvailableRoutes" -> result.success(queryAvailableRoutes())
       "selectInputRoute" -> {
         val route = call.argument<String>("route") ?: "builtInMic"
-        applyInputRoute(route)
-        result.success(null)
+        ioExecutor.execute {
+          try {
+            selectInputRouteLocked(route)
+            mainHandler.post { result.success(null) }
+          } catch (e: Exception) {
+            mainHandler.post {
+              result.error("ROUTE_SELECT_FAILED", e.message, null)
+            }
+          }
+        }
       }
       "startRecording" -> {
         val sampleRateHz = call.argument<Int>("sampleRateHz") ?: 16000
         val enableAgc = call.argument<Boolean>("enableAgc") ?: true
-        val route = call.argument<String>("route") ?: "builtInMic"
-        try {
-          startRecording(sampleRateHz, enableAgc, route)
-          result.success(null)
-        } catch (e: Exception) {
-          result.error("RECORD_START_FAILED", e.message, null)
+        val route = call.argument<String>("route") ?: selectedRoute
+        ioExecutor.execute {
+          try {
+            startRecordingLocked(sampleRateHz, enableAgc, route)
+            mainHandler.post { result.success(null) }
+          } catch (e: SecurityException) {
+            mainHandler.post {
+              result.error("PERMISSION_DENIED", e.message, null)
+            }
+          } catch (e: Exception) {
+            mainHandler.post {
+              result.error("RECORD_START_FAILED", e.message, null)
+            }
+          }
         }
       }
       "stopRecording" -> {
         ioExecutor.execute {
-          val pcmBytes = stopRecording()
+          val pcmBytes = stopRecordingLocked()
           mainHandler.post { result.success(pcmBytes) }
         }
       }
       "abortRecording" -> {
         ioExecutor.execute {
-          abortRecording()
+          abortRecordingLocked()
           mainHandler.post { result.success(null) }
         }
       }
       "startFrameStream" -> {
         val sampleRateHz = call.argument<Int>("sampleRateHz") ?: 16000
-        try {
-          val actualRate = startFrameStream(sampleRateHz)
-          result.success(actualRate)
-        } catch (e: Exception) {
-          result.error("FRAME_STREAM_FAILED", e.message, null)
+        ioExecutor.execute {
+          try {
+            val actualRate = startFrameStreamLocked(sampleRateHz)
+            mainHandler.post { result.success(actualRate) }
+          } catch (e: SecurityException) {
+            mainHandler.post {
+              result.error("PERMISSION_DENIED", e.message, null)
+            }
+          } catch (e: Exception) {
+            mainHandler.post {
+              result.error("FRAME_STREAM_FAILED", e.message, null)
+            }
+          }
         }
       }
       "stopFrameStream" -> {
-        stopFrameStream()
-        result.success(null)
+        ioExecutor.execute {
+          stopFrameStreamLocked()
+          mainHandler.post { result.success(null) }
+        }
       }
       "extractFlutterAsset" -> {
         val assetKey = call.argument<String>("assetKey")
@@ -453,147 +504,13 @@ class VoiceAssistantFlutterPlugin :
   }
 
   // ---------------------------------------------------------------------------
-  // Audio Capture & Routing
+  // Audio Capture & Routing (executed serially on ioExecutor)
   // ---------------------------------------------------------------------------
 
   @SuppressLint("MissingPermission")
-  private fun startRecording(sampleRateHz: Int, enableAgc: Boolean, route: String) {
-    synchronized(recordingLock) {
-      if (isRecording.get()) {
-        return
-      }
-      if (ContextCompat.checkSelfPermission(
-          appContext,
-          Manifest.permission.RECORD_AUDIO,
-        ) != PackageManager.PERMISSION_GRANTED
-      ) {
-        throw SecurityException("RECORD_AUDIO permission is not granted.")
-      }
-
-      requestAudioFocus()
-      applyInputRoute(route)
-
-      val minBuffer = AudioRecord.getMinBufferSize(
-        sampleRateHz,
-        AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT,
-      )
-      val bufferSize = maxOf(minBuffer * 2, sampleRateHz)
-      val recorder = AudioRecord(
-        MediaRecorder.AudioSource.VOICE_RECOGNITION,
-        sampleRateHz,
-        AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT,
-        bufferSize,
-      )
-      if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-        recorder.release()
-        abandonAudioFocus()
-        restoreAudioModeAndRouting()
-        throw IllegalStateException("AudioRecord failed to initialize.")
-      }
-
-      if (enableAgc && AutomaticGainControl.isAvailable()) {
-        activeAgc = AutomaticGainControl.create(recorder.audioSessionId)?.apply {
-          enabled = true
-        }
-      }
-
-      val output = ByteArrayOutputStream(bufferSize * 4)
-      recordedPcmBytes = output
-      activeRecorder = recorder
-      isRecording.set(true)
-      recorder.startRecording()
-
-      recordingThread = Thread({
-        val chunk = ByteArray(2048)
-        while (isRecording.get()) {
-          val read = recorder.read(chunk, 0, chunk.size)
-          if (read > 0) {
-            synchronized(output) {
-              output.write(chunk, 0, read)
-            }
-          } else if (read < 0) {
-            emitInterruption("systemError", "AudioRecord read error: $read")
-            break
-          }
-        }
-      }, "va_ptt_record").apply { start() }
-    }
-  }
-
-  private fun stopRecording(): ByteArray {
-    val thread: Thread?
-    val recorder: AudioRecord?
-    val agc: AutomaticGainControl?
-    val output: ByteArrayOutputStream?
-    synchronized(recordingLock) {
-      if (!isRecording.compareAndSet(true, false)) {
-        return ByteArray(0)
-      }
-      thread = recordingThread
-      recordingThread = null
-      recorder = activeRecorder
-      activeRecorder = null
-      agc = activeAgc
-      activeAgc = null
-      output = recordedPcmBytes
-      recordedPcmBytes = null
-    }
-
-    try {
-      recorder?.stop()
-    } catch (_: Exception) {
-    }
-    try {
-      thread?.join(500)
-    } catch (_: InterruptedException) {
-    }
-    agc?.release()
-    recorder?.release()
-    abandonAudioFocus()
-    restoreAudioModeAndRouting()
-
-    return if (output != null) {
-      synchronized(output) { output.toByteArray() }
-    } else {
-      ByteArray(0)
-    }
-  }
-
-  private fun abortRecording() {
-    val thread: Thread?
-    val recorder: AudioRecord?
-    val agc: AutomaticGainControl?
-    synchronized(recordingLock) {
-      isRecording.set(false)
-      thread = recordingThread
-      recordingThread = null
-      recorder = activeRecorder
-      activeRecorder = null
-      agc = activeAgc
-      activeAgc = null
-      recordedPcmBytes = null
-    }
-
-    try {
-      recorder?.stop()
-    } catch (_: Exception) {
-    }
-    try {
-      thread?.join(300)
-    } catch (_: InterruptedException) {
-    }
-    agc?.release()
-    recorder?.release()
-    abandonAudioFocus()
-    restoreAudioModeAndRouting()
-  }
-
-  @SuppressLint("MissingPermission")
-  private fun startFrameStream(sampleRateHz: Int): Int {
-    if (isStreaming.get()) {
-      return activeStreamRecorder?.sampleRate ?: sampleRateHz
+  private fun startRecordingLocked(sampleRateHz: Int, enableAgc: Boolean, route: String) {
+    if (isRecording.get()) {
+      return
     }
     if (ContextCompat.checkSelfPermission(
         appContext,
@@ -602,6 +519,10 @@ class VoiceAssistantFlutterPlugin :
     ) {
       throw SecurityException("RECORD_AUDIO permission is not granted.")
     }
+
+    selectedRoute = route
+    requestAudioFocus()
+    applyInputRouteIfActive(route)
 
     val minBuffer = AudioRecord.getMinBufferSize(
       sampleRateHz,
@@ -618,8 +539,137 @@ class VoiceAssistantFlutterPlugin :
     )
     if (recorder.state != AudioRecord.STATE_INITIALIZED) {
       recorder.release()
+      abandonAudioFocus()
+      restoreAudioModeAndRoutingIfIdle()
+      throw IllegalStateException("AudioRecord failed to initialize.")
+    }
+
+    findPreferredInputDevice(route)?.let { recorder.setPreferredDevice(it) }
+
+    if (enableAgc && AutomaticGainControl.isAvailable()) {
+      activeAgc = AutomaticGainControl.create(recorder.audioSessionId)?.apply {
+        enabled = true
+      }
+    }
+
+    val output = ByteArrayOutputStream(bufferSize * 4)
+    recordedPcmBytes = output
+    activeRecorder = recorder
+    isRecording.set(true)
+    recorder.startRecording()
+
+    recordingThread = Thread({
+      val chunk = ByteArray(2048)
+      while (isRecording.get()) {
+        val read = recorder.read(chunk, 0, chunk.size)
+        if (read > 0) {
+          synchronized(output) {
+            output.write(chunk, 0, read)
+          }
+        } else if (read < 0) {
+          emitInterruption("systemError", "AudioRecord read error: $read")
+          break
+        }
+      }
+    }, "va_ptt_record").apply { start() }
+  }
+
+  private fun stopRecordingLocked(): ByteArray {
+    if (!isRecording.compareAndSet(true, false)) {
+      return ByteArray(0)
+    }
+    val thread = recordingThread
+    recordingThread = null
+    val recorder = activeRecorder
+    activeRecorder = null
+    val agc = activeAgc
+    activeAgc = null
+    val output = recordedPcmBytes
+    recordedPcmBytes = null
+
+    try {
+      recorder?.stop()
+    } catch (_: Exception) {
+    }
+    try {
+      thread?.join(1000)
+    } catch (_: InterruptedException) {
+    }
+    agc?.release()
+    if (thread == null || !thread.isAlive) {
+      recorder?.release()
+    }
+    abandonAudioFocus()
+    restoreAudioModeAndRoutingIfIdle()
+
+    return if (output != null) {
+      synchronized(output) { output.toByteArray() }
+    } else {
+      ByteArray(0)
+    }
+  }
+
+  private fun abortRecordingLocked() {
+    isRecording.set(false)
+    val thread = recordingThread
+    recordingThread = null
+    val recorder = activeRecorder
+    activeRecorder = null
+    val agc = activeAgc
+    activeAgc = null
+    recordedPcmBytes = null
+
+    try {
+      recorder?.stop()
+    } catch (_: Exception) {
+    }
+    try {
+      thread?.join(1000)
+    } catch (_: InterruptedException) {
+    }
+    agc?.release()
+    if (thread == null || !thread.isAlive) {
+      recorder?.release()
+    }
+    abandonAudioFocus()
+    restoreAudioModeAndRoutingIfIdle()
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun startFrameStreamLocked(sampleRateHz: Int): Int {
+    if (isStreaming.get()) {
+      return activeStreamRecorder?.sampleRate ?: sampleRateHz
+    }
+    if (ContextCompat.checkSelfPermission(
+        appContext,
+        Manifest.permission.RECORD_AUDIO,
+      ) != PackageManager.PERMISSION_GRANTED
+    ) {
+      throw SecurityException("RECORD_AUDIO permission is not granted.")
+    }
+
+    applyInputRouteIfActive(selectedRoute)
+
+    val minBuffer = AudioRecord.getMinBufferSize(
+      sampleRateHz,
+      AudioFormat.CHANNEL_IN_MONO,
+      AudioFormat.ENCODING_PCM_16BIT,
+    )
+    val bufferSize = maxOf(minBuffer * 2, sampleRateHz)
+    val recorder = AudioRecord(
+      MediaRecorder.AudioSource.VOICE_RECOGNITION,
+      sampleRateHz,
+      AudioFormat.CHANNEL_IN_MONO,
+      AudioFormat.ENCODING_PCM_16BIT,
+      bufferSize,
+    )
+    if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+      recorder.release()
+      restoreAudioModeAndRoutingIfIdle()
       throw IllegalStateException("AudioRecord frame stream failed to initialize.")
     }
+
+    findPreferredInputDevice(selectedRoute)?.let { recorder.setPreferredDevice(it) }
 
     activeStreamRecorder = recorder
     isStreaming.set(true)
@@ -631,9 +681,8 @@ class VoiceAssistantFlutterPlugin :
         val read = recorder.read(chunk, 0, chunk.size)
         if (read > 0) {
           val copy = chunk.copyOf(read)
-          val sink = frameSink
-          if (sink != null) {
-            mainHandler.post { sink.success(copy) }
+          if (frameSink != null) {
+            mainHandler.post { frameSink?.success(copy) }
           }
         } else if (read < 0) {
           break
@@ -644,21 +693,27 @@ class VoiceAssistantFlutterPlugin :
     return recorder.sampleRate
   }
 
-  private fun stopFrameStream() {
+  private fun stopFrameStreamLocked() {
     if (!isStreaming.compareAndSet(true, false)) {
       return
     }
+    val thread = streamingThread
+    streamingThread = null
+    val recorder = activeStreamRecorder
+    activeStreamRecorder = null
+
     try {
-      activeStreamRecorder?.stop()
+      recorder?.stop()
     } catch (_: Exception) {
     }
     try {
-      streamingThread?.join(300)
+      thread?.join(1000)
     } catch (_: InterruptedException) {
     }
-    streamingThread = null
-    activeStreamRecorder?.release()
-    activeStreamRecorder = null
+    if (thread == null || !thread.isAlive) {
+      recorder?.release()
+    }
+    restoreAudioModeAndRoutingIfIdle()
   }
 
   private fun queryAvailableRoutes(): List<String> {
@@ -685,12 +740,52 @@ class VoiceAssistantFlutterPlugin :
     return routes.toList()
   }
 
+  private fun findPreferredInputDevice(route: String): AudioDeviceInfo? {
+    val devices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+    return when (route) {
+      "bluetoothLeHeadset" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+      } else {
+        null
+      }
+      "bluetoothHeadset" -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+      "wiredHeadset" -> devices.firstOrNull {
+        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+          it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+      }
+      else -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+    }
+  }
+
+  private fun selectInputRouteLocked(route: String) {
+    if (route != "builtInMic" && !queryAvailableRoutes().contains(route)) {
+      throw IllegalStateException("Audio input route '$route' is not available.")
+    }
+    selectedRoute = route
+    if (isRecording.get() || isStreaming.get()) {
+      val applied = applyInputRouteIfActive(route)
+      if (!applied && route != "builtInMic") {
+        throw IllegalStateException("Failed to activate audio route '$route'.")
+      }
+      findPreferredInputDevice(route)?.let { device ->
+        activeRecorder?.setPreferredDevice(device)
+        activeStreamRecorder?.setPreferredDevice(device)
+      }
+    } else if (route == "builtInMic") {
+      restoreAudioModeAndRoutingIfIdle()
+    }
+  }
+
   @Suppress("DEPRECATION")
-  private fun applyInputRoute(route: String) {
+  private fun applyInputRouteIfActive(route: String): Boolean {
     val isBluetooth = route == "bluetoothHeadset" || route == "bluetoothLeHeadset"
-    if (isBluetooth && previousAudioMode == null) {
-      previousAudioMode = audioManager.mode
-      audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    if (isBluetooth) {
+      if (previousAudioMode == null) {
+        previousAudioMode = audioManager.mode
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+      }
+    } else {
+      restoreAudioModeAndRoutingNow()
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -704,30 +799,41 @@ class VoiceAssistantFlutterPlugin :
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
               it.type == AudioDeviceInfo.TYPE_USB_HEADSET
           }
-        else -> audioManager.availableCommunicationDevices
-          .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        else -> null
       }
-      if (target != null) {
+      return if (target != null) {
         audioManager.setCommunicationDevice(target)
       } else if (route == "builtInMic") {
         audioManager.clearCommunicationDevice()
+        true
+      } else {
+        false
       }
-    } else {
-      when (route) {
-        "bluetoothHeadset", "bluetoothLeHeadset" -> {
-          audioManager.startBluetoothSco()
-          audioManager.isBluetoothScoOn = true
-        }
-        else -> {
-          audioManager.stopBluetoothSco()
-          audioManager.isBluetoothScoOn = false
-        }
+    }
+
+    return when (route) {
+      "bluetoothHeadset", "bluetoothLeHeadset" -> {
+        audioManager.startBluetoothSco()
+        audioManager.isBluetoothScoOn = true
+        true
+      }
+      else -> {
+        audioManager.stopBluetoothSco()
+        audioManager.isBluetoothScoOn = false
+        true
       }
     }
   }
 
+  private fun restoreAudioModeAndRoutingIfIdle() {
+    if (isRecording.get() || isStreaming.get()) {
+      return
+    }
+    restoreAudioModeAndRoutingNow()
+  }
+
   @Suppress("DEPRECATION")
-  private fun restoreAudioModeAndRouting() {
+  private fun restoreAudioModeAndRoutingNow() {
     val savedMode = previousAudioMode ?: return
     previousAudioMode = null
     try {
@@ -763,15 +869,19 @@ class VoiceAssistantFlutterPlugin :
   }
 
   private fun emitAvailableRoutes() {
-    val sink = routeSink ?: return
+    if (routeSink == null) {
+      return
+    }
     val routes = queryAvailableRoutes()
-    mainHandler.post { sink.success(routes) }
+    mainHandler.post { routeSink?.success(routes) }
   }
 
   private fun emitInterruption(reason: String, message: String) {
-    val sink = interruptionSink ?: return
+    if (interruptionSink == null) {
+      return
+    }
     val payload = mapOf("reason" to reason, "message" to message)
-    mainHandler.post { sink.success(payload) }
+    mainHandler.post { interruptionSink?.success(payload) }
   }
 
   private fun extractAssetStreaming(assetKey: String, destPath: String): Map<String, Any> {
@@ -787,7 +897,8 @@ class VoiceAssistantFlutterPlugin :
       FileOutputStream(destFile, false).use { output ->
         while (true) {
           val read = input.read(buffer)
-          if (read <= 0) break
+          if (read < 0) break
+          if (read == 0) continue
           output.write(buffer, 0, read)
           digest.update(buffer, 0, read)
           totalBytes += read
@@ -803,7 +914,7 @@ class VoiceAssistantFlutterPlugin :
     )
   }
 
-  private fun getOrCreateTelemetryKey(alias: String): String {
+  private fun getOrCreateTelemetryKey(alias: String): String = synchronized(keystoreLock) {
     val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val secretKey = getOrCreateKeystoreSecretKey(alias)
     val storedCipher = prefs.getString("${alias}_cipher", null)
@@ -825,10 +936,13 @@ class VoiceAssistantFlutterPlugin :
     cipher.init(Cipher.ENCRYPT_MODE, secretKey)
     val encrypted = cipher.doFinal(generatedHex.toByteArray(Charsets.UTF_8))
 
-    prefs.edit()
+    val committed = prefs.edit()
       .putString("${alias}_cipher", Base64.encodeToString(encrypted, Base64.NO_WRAP))
       .putString("${alias}_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-      .apply()
+      .commit()
+    if (!committed) {
+      throw IllegalStateException("Failed to commit wrapped telemetry key to SharedPreferences.")
+    }
 
     return generatedHex
   }

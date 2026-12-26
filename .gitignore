@@ -27,3 +27,7 @@ pubspec.lock
 packages/voice_assistant_native/android/src/main/jniLibs/
 packages/voice_assistant_native/ios/Frameworks/
 assets/models/
+
+# Native build & Python caches
+.cxx/
+__pycache__/
