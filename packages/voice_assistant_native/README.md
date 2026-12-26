@@ -27,6 +27,25 @@ Dart FFI bindings and background `Isolate` worker wrapping unmodified stock
 Gradle/CMake and CocoaPods native build configs. All code under `lib/` remains
 pure Dart FFI with zero `package:flutter/` or `dart:ui` imports.
 
+## Self-Contained App Distribution (Android & iOS)
+
+Run `scripts/build_native_libs.sh` once per platform before `flutter build`:
+
+```bash
+# Android arm64-v8a (NDK r28+, 16 KB ELF aligned -> android/src/main/jniLibs/arm64-v8a/)
+ANDROID_NDK_HOME=/path/to/ndk/28.x ./scripts/build_native_libs.sh --platform android
+
+# iOS xcframeworks (-> ios/Frameworks/)
+./scripts/build_native_libs.sh --platform ios
+
+# macOS local development (Homebrew stock dylibs)
+./scripts/build_native_libs.sh --platform macos
+```
+
+Both `android/src/main/jniLibs/` and `ios/Frameworks/` are gitignored and
+automatically packaged by Gradle and `voice_assistant_native.podspec` during
+normal `flutter build apk` / `flutter build ipa` / `pod install` runs.
+
 ## Android 15+ 16 KB ELF Alignment
 
 `android/build.gradle` and `android/CMakeLists.txt` configure:
@@ -58,8 +77,10 @@ flutter build apk -PwhisperCppDir=/path/to/stock/whisper.cpp
 ## iOS CocoaPods Build
 
 `ios/voice_assistant_native.podspec` compiles `src/page_size_check.c` and
-optionally vendors prebuilt stock xcframeworks when supplied at `pod install`
-time:
+auto-discovers prebuilt `llama.xcframework` / `whisper.xcframework` placed in
+gitignored `ios/Frameworks/` (by `scripts/build_native_libs.sh --platform ios`).
+Alternatively, stock upstream source directories can be supplied at
+`pod install` time:
 
 ```bash
 VOICE_ASSISTANT_LLAMA_CPP_DIR=/path/to/stock/llama.cpp \

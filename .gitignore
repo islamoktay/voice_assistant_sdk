@@ -22,3 +22,8 @@ pubspec.lock
 *.dll
 *.a
 *.xcframework/
+
+# Local zero-MDM model bundles & prebuilt native drops
+packages/voice_assistant_native/android/src/main/jniLibs/
+packages/voice_assistant_native/ios/Frameworks/
+assets/models/

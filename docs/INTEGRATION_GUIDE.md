@@ -68,62 +68,107 @@ Always run `flutter pub get` (not `dart pub get`).
 
 ---
 
-## 2. Model Provisioning & Native Runtime Builds
+## 2. Bundling Models & Native Runtimes Inside the App Binary
 
-### Expected Model Files (Never Committed to Git)
+Everything ships **inside your app binary (APK/IPA)** — zero MDM, zero runtime internet downloads, and zero custom C++ asset-loader forks. Models stay out of git and are fetched/built at release time.
 
-Load models from local filesystem paths via `FileSystemModelProvider` (MDM Option B — stock native runtimes, zero custom asset-loader forks):
+### Step A — Bundle Model Weights (`AssetBundleModelProvider`)
 
-| Artifact | Example File | Size (approx.) | Notes |
-| --- | --- | --- | --- |
-| LLM weights | `qwen3-0.6b-q4_k_m.gguf` | ~378 MB | Qwen3 0.6B `Q4_K_M`, always run with `disableThinkingMode: true` |
-| STT weights | `ggml-base.bin` (or `ggml-tiny.bin`) | ~141 MB / ~75 MB | Multilingual Whisper (`task="transcribe"` enforced) |
-| VAD weights (optional) | `ggml-silero-v5.1.2.bin` | ~864 KB | Silero VAD v5.1.2 (trims leading/trailing silence) |
-| LoRA adapter (optional) | `domain-adapter.gguf` | ~5–20 MB | Domain-tuned adapter matching `base_model_version` |
+1. Fetch the open-source models into your host app's gitignored `assets/models/` directory:
 
-Resolve the on-device directory at runtime (e.g., an MDM-provisioned directory or `getApplicationSupportDirectory()` from `path_provider`):
+   ```bash
+   ./scripts/fetch_models.sh --dir ../your_app/assets/models
+   ```
 
-```dart
-import 'package:voice_assistant_core/voice_assistant_core.dart';
+   This downloads:
 
-ModelProvider buildModelProvider(String modelsDir) {
-  return FileSystemModelProvider(
-    paths: ModelBundlePaths(
-      sttModelPath: '$modelsDir/ggml-base.bin',
-      llmModelPath: '$modelsDir/qwen3-0.6b-q4_k_m.gguf',
-      vadModelPath: '$modelsDir/ggml-silero-v5.1.2.bin',
-      // loraAdapterPath: '$modelsDir/domain-adapter.gguf',
-    ),
-  );
-}
-```
+   | Artifact | File | Size (approx.) | Notes |
+   | --- | --- | --- | --- |
+   | LLM weights | `qwen3-0.6b-q4_k_m.gguf` | ~378 MB | Qwen3 0.6B `Q4_K_M`, always run with `disableThinkingMode: true` |
+   | STT weights | `ggml-base.bin` (or `ggml-tiny.bin` via `--whisper tiny`) | ~141 MB / ~75 MB | Multilingual Whisper (`task="transcribe"` enforced) |
+   | VAD weights | `ggml-silero-v5.1.2.bin` | ~864 KB | Silero VAD v5.1.2 (trims leading/trailing silence) |
 
-### macOS Local Development Setup
+2. Add `assets/models/` to your host app's `.gitignore` and declare the files in `pubspec.yaml`:
 
-Install unmodified stock runtimes outside your repo via Homebrew:
+   ```yaml
+   flutter:
+     assets:
+       - assets/models/qwen3-0.6b-q4_k_m.gguf
+       - assets/models/ggml-base.bin
+       - assets/models/ggml-silero-v5.1.2.bin
+   ```
+
+3. On Android, prevent Gradle from recompressing quantized weights in `android/app/build.gradle`:
+
+   ```groovy
+   android {
+       aaptOptions {
+           noCompress += ["gguf", "bin", "onnx"]
+       }
+   }
+   ```
+
+4. Wire `AssetBundleModelProvider` using `getApplicationSupportDirectory` (from `path_provider`). On first launch it streams each file once to local app storage with atomic rename + SHA-256 verification and emits progress updates; subsequent launches hit `.provisioned.json` immediately without re-copying.
+
+   ```dart
+   import 'dart:io';
+
+   import 'package:path_provider/path_provider.dart';
+   import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
+
+   ModelProvider buildModelProvider({
+     void Function(ModelProvisioningProgress progress)? onProgress,
+   }) {
+     return AssetBundleModelProvider(
+       spec: const AssetModelBundleSpec(
+         bundleVersion: 'v1.0.0', // Bump to upgrade models & prune old versions.
+         stt: AssetModelSpec(
+           assetKey: 'assets/models/ggml-base.bin',
+           fileName: 'ggml-base.bin',
+           // Optional: paste SHA-256 & byte size printed by scripts/fetch_models.sh.
+         ),
+         llm: AssetModelSpec(
+           assetKey: 'assets/models/qwen3-0.6b-q4_k_m.gguf',
+           fileName: 'qwen3-0.6b-q4_k_m.gguf',
+         ),
+         vad: AssetModelSpec(
+           assetKey: 'assets/models/ggml-silero-v5.1.2.bin',
+           fileName: 'ggml-silero-v5.1.2.bin',
+         ),
+         // Optional domain LoRA adapter bundled inside assets/models/:
+         // loraAdapter: AssetModelSpec(
+         //   assetKey: 'assets/models/domain-adapter.gguf',
+         //   fileName: 'domain-adapter.gguf',
+         // ),
+       ),
+       targetDirectoryProvider: getApplicationSupportDirectory,
+       onProgress: onProgress,
+     );
+   }
+   ```
+
+   *(For desktop tests referencing local files directly, `FileSystemModelProvider` remains available.)*
+
+### Step B — Embed Stock Native Runtimes (Android & iOS)
+
+Run the build script once per target platform before `flutter build apk` / `flutter build ipa`:
 
 ```bash
-brew install llama.cpp whisper-cpp
+# Android (arm64-v8a, NDK r28+, 16 KB ELF aligned):
+# Copies .so files into gitignored packages/voice_assistant_native/android/src/main/jniLibs/arm64-v8a/
+ANDROID_NDK_HOME=/path/to/ndk/28.x ./scripts/build_native_libs.sh --platform android
+
+# iOS (device + simulator xcframeworks):
+# Copies llama.xcframework & whisper.xcframework into gitignored packages/voice_assistant_native/ios/Frameworks/
+./scripts/build_native_libs.sh --platform ios
+
+# macOS local development (Homebrew stock dylibs):
+./scripts/build_native_libs.sh --platform macos
 ```
 
-Pass the library paths when creating `NativeEngineBundle` (or via `VOICE_ASSISTANT_LLAMA_LIB` / `VOICE_ASSISTANT_WHISPER_LIB` environment variables):
+`voice_assistant_native` automatically packages any `.so` files in `android/src/main/jniLibs/arm64-v8a/` and any `.xcframework` in `ios/Frameworks/` during normal `flutter build` / `pod install` runs — zero extra build flags needed.
 
-- `/opt/homebrew/lib/libllama.dylib`
-- `/opt/homebrew/lib/libwhisper.dylib`
-
-### Android Setup (NDK r28+, 16 KB Aligned)
-
-`packages/voice_assistant_native` is registered as a Flutter FFI plugin (`ffiPlugin: true`). Its Gradle/CMake config enforces NDK r28+, `-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, `-Wl,-z,max-page-size=16384`, and `useLegacyPackaging = false`.
-
-Build with stock upstream source directories:
-
-```bash
-flutter build apk -PllamaCppDir=/path/to/stock/llama.cpp
-# or
-flutter build apk -PwhisperCppDir=/path/to/stock/whisper.cpp
-```
-
-> **Unified `ggml` note:** Stock `llama.cpp` and `whisper.cpp` each bundle their own `ggml` subdirectory. Passing both `-PllamaCppDir` and `-PwhisperCppDir` into one CMake configure can produce duplicate `ggml` targets. Either build against a unified/external `ggml` or package one runtime as a prebuilt 16 KB-aligned `.so` (verify with `zipalign -c -P 16 -v 4 app.apk`).
+### Platform Permissions & iPad 4 GB Profile
 
 Add permissions to `android/app/src/main/AndroidManifest.xml`:
 
@@ -132,21 +177,6 @@ Add permissions to `android/app/src/main/AndroidManifest.xml`:
 <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 ```
-
-### iOS Setup (CocoaPods)
-
-Provide stock Apple xcframeworks at `pod install` time:
-
-```bash
-VOICE_ASSISTANT_LLAMA_CPP_DIR=/path/to/stock/llama.cpp \
-VOICE_ASSISTANT_WHISPER_CPP_DIR=/path/to/stock/whisper.cpp \
-pod install
-```
-
-Expected paths relative to those directories:
-
-- `$VOICE_ASSISTANT_LLAMA_CPP_DIR/build-apple/llama.xcframework`
-- `$VOICE_ASSISTANT_WHISPER_CPP_DIR/build-apple/whisper.xcframework`
 
 Add microphone usage description to `ios/Runner/Info.plist`:
 
@@ -627,9 +657,8 @@ import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
 import 'package:voice_assistant_native/voice_assistant_native.dart';
 
 class HostVoiceShell extends StatefulWidget {
-  const HostVoiceShell({required this.modelsDir, required this.dbPath, super.key});
+  const HostVoiceShell({required this.dbPath, super.key});
 
-  final String modelsDir;
   final String dbPath;
 
   @override
@@ -641,6 +670,7 @@ class _HostVoiceShellState extends State<HostVoiceShell> {
   VoiceAssistantController? _controller;
   SqlCipherTelemetryStore? _telemetryStore;
   VoiceActionDraft? _resolvedDraft;
+  ModelProvisioningProgress? _provisioningProgress;
 
   @override
   void initState() {
@@ -662,7 +692,13 @@ class _HostVoiceShellState extends State<HostVoiceShell> {
     }
 
     final sdk = VoiceAssistantSdk(
-      modelProvider: buildModelProvider(widget.modelsDir),
+      modelProvider: buildModelProvider(
+        onProgress: (ModelProvisioningProgress progress) {
+          if (mounted) {
+            setState(() => _provisioningProgress = progress);
+          }
+        },
+      ),
       actionRegistry: buildActionRegistry(),
       entityResolver: buildEntityResolver(const <CatalogEntry>[]),
       piiRedactor: redactor,
@@ -697,8 +733,18 @@ class _HostVoiceShellState extends State<HostVoiceShell> {
 
     _bundle = bundle;
     _telemetryStore = telemetryStore;
-    setState(() => _controller = controller);
     await controller.initialize();
+    if (!mounted) {
+      controller.dispose();
+      await sdk.dispose();
+      await bundle.dispose();
+      await telemetryStore.close();
+      return;
+    }
+    setState(() {
+      _provisioningProgress = null;
+      _controller = controller;
+    });
   }
 
   @override
@@ -754,7 +800,25 @@ class _HostVoiceShellState extends State<HostVoiceShell> {
   Widget build(BuildContext context) {
     final controller = _controller;
     if (controller == null) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      final p = _provisioningProgress;
+      return Scaffold(
+        body: Center(
+          child: p == null
+              ? const CircularProgressIndicator()
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Preparing offline models '
+                      '(${p.completedFiles + 1}/${p.totalFiles}): '
+                      '${p.artifactName}',
+                    ),
+                  ],
+                ),
+        ),
+      );
     }
 
     return Scaffold(

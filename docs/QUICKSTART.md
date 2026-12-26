@@ -108,25 +108,43 @@ ActionRegistry buildActionRegistry() {
 }
 ```
 
-## 3. Provide Local Model Paths (`ModelProvider`)
+## 3. Bundle Models Inside the App (`AssetBundleModelProvider`)
 
-Use `FileSystemModelProvider` (MDM Option B) so stock native runtimes load weights directly from device storage without custom C++ loader forks or network downloads:
+For self-contained app distribution (zero MDM, zero runtime downloads), fetch the model files into your host app's gitignored `assets/models/` directory:
+
+```bash
+./scripts/fetch_models.sh --dir ../your_app/assets/models
+```
+
+Declare them under `flutter.assets` in `pubspec.yaml`, add `aaptOptions { noCompress += ["gguf", "bin", "onnx"] }` on Android, and wire `AssetBundleModelProvider` so models extract once on first launch:
 
 ```dart
-import 'package:voice_assistant_core/voice_assistant_core.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
 
-ModelProvider buildModelProvider(String modelsDir) {
-  return FileSystemModelProvider(
-    paths: ModelBundlePaths(
-      sttModelPath: '$modelsDir/ggml-base-q8_0.bin',
-      llmModelPath: '$modelsDir/qwen3-0.6b-q4_k_m.gguf',
-      vadModelPath: '$modelsDir/silero-vad.bin',
-      // Optional dynamic LoRA adapter (must match base_model_version).
-      // loraAdapterPath: '$modelsDir/domain-adapter.gguf',
+ModelProvider buildModelProvider() {
+  return AssetBundleModelProvider(
+    spec: const AssetModelBundleSpec(
+      bundleVersion: 'v1.0.0',
+      stt: AssetModelSpec(
+        assetKey: 'assets/models/ggml-base.bin',
+        fileName: 'ggml-base.bin',
+      ),
+      llm: AssetModelSpec(
+        assetKey: 'assets/models/qwen3-0.6b-q4_k_m.gguf',
+        fileName: 'qwen3-0.6b-q4_k_m.gguf',
+      ),
+      vad: AssetModelSpec(
+        assetKey: 'assets/models/ggml-silero-v5.1.2.bin',
+        fileName: 'ggml-silero-v5.1.2.bin',
+      ),
     ),
+    targetDirectoryProvider: getApplicationSupportDirectory,
   );
 }
 ```
+
+For local desktop testing against pre-downloaded files, use `FileSystemModelProvider`.
 
 For safe over-the-air model refreshes, use `OtaModelUpdater` (SHA-256 verification, `base_model_version` check, atomic POSIX rename — never `bsdiff` on re-quantized merged GGUF weights) paired with `RollbackWatchdog` and `VoiceAssistantSdk.killSwitchEnabled`.
 
@@ -224,7 +242,7 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
     }
 
     final sdk = VoiceAssistantSdk(
-      modelProvider: buildModelProvider('/path/to/models'),
+      modelProvider: buildModelProvider(),
       actionRegistry: buildActionRegistry(),
       entityResolver: buildEntityResolver(),
       piiRedactor: const AppPiiRedactor(),

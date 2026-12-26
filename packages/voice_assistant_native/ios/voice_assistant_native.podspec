@@ -16,11 +16,17 @@ precompiled binaries in git.
   s.public_header_files = []
   s.platform         = :ios, '15.0'
 
-  # Optional stock llama.cpp and whisper.cpp xcframeworks can be supplied by
-  # the host app via VOICE_ASSISTANT_LLAMA_CPP_DIR and
-  # VOICE_ASSISTANT_WHISPER_CPP_DIR at pod install time. Zero custom
-  # asset-loader forks are used; weights load from filesystem paths (Option B).
+  # Auto-discover prebuilt xcframeworks dropped into ios/Frameworks/ (gitignored)
+  # by scripts/build_native_libs.sh for zero-MDM self-contained builds, or
+  # supplied via VOICE_ASSISTANT_LLAMA_CPP_DIR / VOICE_ASSISTANT_WHISPER_CPP_DIR.
+  # Zero custom asset-loader forks are used; weights load from filesystem paths.
   vendored = []
+
+  local_frameworks_dir = File.join(__dir__, 'Frameworks')
+  %w[llama.xcframework whisper.xcframework].each do |fw_name|
+    local_fw = File.join(local_frameworks_dir, fw_name)
+    vendored << File.join('Frameworks', fw_name) if File.directory?(local_fw)
+  end
 
   llama_dir = ENV['VOICE_ASSISTANT_LLAMA_CPP_DIR']
   if llama_dir && File.directory?(llama_dir)
@@ -34,6 +40,7 @@ precompiled binaries in git.
     vendored << whisper_xcframework if File.directory?(whisper_xcframework)
   end
 
+  vendored.uniq!
   s.vendored_frameworks = vendored unless vendored.empty?
 
   s.pod_target_xcconfig = {
