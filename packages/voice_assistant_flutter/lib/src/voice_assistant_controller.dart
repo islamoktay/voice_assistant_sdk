@@ -6,8 +6,10 @@ import 'package:voice_assistant_core/voice_assistant_core.dart';
 /// Lightweight [ChangeNotifier] bridging [VoiceAssistantSdk] to Flutter widgets
 /// without imposing BLoC, Riverpod, or another external state library.
 ///
-/// Also observes [WidgetsBindingObserver.didHaveMemoryPressure] and forwards
-/// OS low-memory signals to [VoiceAssistantSdk.handleMemoryPressure].
+/// Also observes [WidgetsBindingObserver.didHaveMemoryPressure] (forwarding OS
+/// low-memory signals to [VoiceAssistantSdk.handleMemoryPressure]) and
+/// [WidgetsBindingObserver.didChangeAppLifecycleState] (aborting active PTT
+/// capture when the app moves into the background).
 class VoiceAssistantController extends ChangeNotifier
     with WidgetsBindingObserver {
   /// Creates a controller wrapping [sdk].
@@ -15,14 +17,22 @@ class VoiceAssistantController extends ChangeNotifier
   /// When [observeMemoryPressure] is `true` (default), registers with
   /// [WidgetsBinding.instance] to unload idle LLM weights under memory
   /// pressure.
+  ///
+  /// When [abortCaptureOnBackground] is `true` (defaults to matching
+  /// [observeMemoryPressure]), aborts active PTT listening whenever the app
+  /// enters `paused`, `inactive`, or `detached`.
   VoiceAssistantController({
     required this.sdk,
     this.ownsSdk = false,
     this.observeMemoryPressure = true,
+    bool? abortCaptureOnBackground,
     this.onError,
-  }) : _state = sdk.state {
+    this.logger,
+  })  : abortCaptureOnBackground =
+            abortCaptureOnBackground ?? observeMemoryPressure,
+        _state = sdk.state {
     _subscription = sdk.events.listen(_handleEvent);
-    if (observeMemoryPressure) {
+    if (_shouldObserveBinding) {
       WidgetsBinding.instance.addObserver(this);
     }
   }
@@ -36,9 +46,19 @@ class VoiceAssistantController extends ChangeNotifier
   /// Whether OS memory pressure callbacks are forwarded to [sdk].
   final bool observeMemoryPressure;
 
+  /// Whether active PTT capture is aborted automatically when the app moves to
+  /// the background.
+  final bool abortCaptureOnBackground;
+
   /// Optional error handler for asynchronous failures triggered through this
   /// controller or bound widgets (for example, `startPtt`/`stopPtt` errors).
   final void Function(Object error, StackTrace stackTrace)? onError;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
+
+  bool get _shouldObserveBinding =>
+      observeMemoryPressure || abortCaptureOnBackground;
 
   StreamSubscription<VoiceEvent>? _subscription;
   VoiceSessionState _state;
@@ -92,17 +112,51 @@ class VoiceAssistantController extends ChangeNotifier
 
   @override
   void didHaveMemoryPressure() {
-    if (_disposed) {
+    if (_disposed || !observeMemoryPressure) {
       return;
     }
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.warning,
+      component: 'VoiceAssistantController',
+      message: 'OS memory pressure received; unloading idle LLM weights',
+    );
     unawaited(
-        sdk.handleMemoryPressure().catchError((Object _, StackTrace __) {}));
+      sdk.handleMemoryPressure().catchError((Object _, StackTrace __) {}),
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed ||
+        !abortCaptureOnBackground ||
+        (!isListening && sdk.state != VoiceSessionState.listening)) {
+      return;
+    }
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.info,
+        component: 'VoiceAssistantController',
+        message: 'App backgrounded while listening; aborting PTT capture',
+        fields: <String, Object?>{'lifecycleState': state.name},
+      );
+      unawaited(
+        sdk
+            .abortListening(
+              message: 'Capture aborted because app moved to background.',
+            )
+            .catchError((Object _, StackTrace __) {}),
+      );
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
-    if (observeMemoryPressure) {
+    if (_shouldObserveBinding) {
       WidgetsBinding.instance.removeObserver(this);
     }
     unawaited(_subscription?.cancel());

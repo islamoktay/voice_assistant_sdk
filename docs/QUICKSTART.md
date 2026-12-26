@@ -249,9 +249,14 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
       vadEngine: bundle.vadEngine,
       sttEngine: bundle.sttEngine,
       llmEngine: bundle.llmEngine,
-      // Optional: attach PlatformAudioInputAdapter for 16 kHz PCM capture,
-      // <300 ms bounce filter, max-duration haptic auto-stop, and headset priority.
-      // audioInputAdapter: myAudioInputAdapter,
+      // Optional: attach PlatformAudioInputAdapter backed by the built-in
+      // Android/iOS MethodChannelAudioInputBackend (16 kHz PCM capture,
+      // <300 ms bounce filter, max-duration haptic auto-stop, headset priority).
+      // audioInputAdapter: PlatformAudioInputAdapter(
+      //   backend: MethodChannelAudioInputBackend(),
+      // ),
+      // Optional: attach structured diagnostic logger (never breaks inference).
+      // logger: VoiceLogBuffer(mirrorToStdout: kDebugMode).call,
       config: VoiceRuntimeConfig(
         cpuThreads: 4,
         idleUnloadAfter: const Duration(minutes: 3),
@@ -259,6 +264,7 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
         minUtteranceDuration: const Duration(milliseconds: 300),
         inferenceTimeout: const Duration(seconds: 8),
         maxContextTokens: 1024,
+        maxOutputTokens: 128,
         disableThinkingMode: true,
         // Optional STT/runtime tuning knobs:
         forcedLanguage: 'tr', // or null for auto-detect
@@ -325,7 +331,10 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
               VoiceLowConfidence() => LowConfidenceQuickPickChips.fromEvent(
                   event: event,
                   onSelected: (EntityCandidate candidate) {
-                    // Apply chosen candidate ID and proceed to confirmation.
+                    // Resumes any remaining entity fields + actionValidator.
+                    unawaited(
+                      controller.sdk.resolveLowConfidence(event, candidate),
+                    );
                   },
                 ),
               VoiceRejected() => VoiceRejectedRetryBar.fromEvent(
@@ -350,8 +359,11 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
 
 ### Optional Hardware PTT & Hands-Free Wake-Word (`"Hey [App]"`)
 
-- **Hardware PTT buttons:** Map physical side buttons (e.g., Samsung Galaxy Tab Active5 Active Key) or Bluetooth headset PTT presses using `PttHardwareTrigger` (debounces OS key-repeat events).
-- **Hands-free wake-word trigger:** Wire `WakeWordTrigger` + `SttWakeWordEngine` (reuses your loaded `SttEngine` with zero extra models) or a custom KWS `WakeWordEngine`. See [`INTEGRATION_GUIDE.md`](INTEGRATION_GUIDE.md) for the complete snippet.
+- **Hardware PTT buttons:** Map physical side buttons (e.g., Samsung Galaxy Tab Active5 Active Key) or Bluetooth headset PTT presses using `PttHardwareTrigger` + `EventChannelPttHardwareEventSource`. On Android, forward key events via `VoiceAssistantFlutterPlugin.dispatchKeyEvent(event)`.
+- **Hands-free wake-word trigger:** Wire `WakeWordTrigger` (`releaseMicOnPtt: true` default) + `MethodChannelWakeWordAudioSource` + `SttWakeWordEngine` (reuses your loaded `SttEngine` with zero extra models).
+- **Encrypted telemetry out-of-the-box:** Add optional package `packages/voice_assistant_sqlcipher` and pair `PlatformSqlCipherDatabase()` + `PlatformTelemetryKeyProvider()` with `SqlCipherTelemetryStore`.
+- **Localization & OTA hot-reload:** Pass `strings: const VoiceAssistantStrings.turkish()` to widgets, persist watchdog state with `FileRollbackStateStore`, layer OTA updates with `LayeredModelProvider`, verify signatures with `OtaModelUpdater.signatureVerifier`, and call `await sdk.reloadModels()` after a swap or revert.
+- **Stage timings & test logs:** Read `draft.stageTimings` (`vad`, `stt`, `tier1`, `llm`, `entityResolution`, `validation`, `total`) and run tests with `VOICE_ASSISTANT_TEST_LOGS=1` for structured diagnostic output.
 
 ## 7. Verify Locally
 

@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
+
+import '../logging/voice_logger.dart';
 
 /// Pure-Dart streaming SHA-256 implementation (FIPS 180-4).
 ///
@@ -272,6 +275,7 @@ class OtaUpdateManifest {
     required this.baseModelVersion,
     required this.kind,
     required this.targetFileName,
+    this.signature,
   });
 
   /// Semantic or release version identifier for the incoming artifact.
@@ -288,7 +292,19 @@ class OtaUpdateManifest {
 
   /// Single filename (no directory traversal) inside the install directory.
   final String targetFileName;
+
+  /// Optional detached cryptographic signature (e.g., base64/hex Ed25519)
+  /// verified by [OtaModelUpdater.signatureVerifier] before swapping.
+  final String? signature;
 }
+
+/// Optional cryptographic manifest signature verifier (e.g., Ed25519) invoked
+/// by [OtaModelUpdater] after computing the staged artifact's SHA-256 digest.
+typedef OtaSignatureVerifier = FutureOr<bool> Function({
+  required OtaUpdateManifest manifest,
+  required String computedSha256,
+  required String signature,
+});
 
 /// Outcome classification for [OtaModelUpdater.applyUpdate].
 enum OtaUpdateStatus {
@@ -306,6 +322,9 @@ enum OtaUpdateStatus {
 
   /// Computed SHA-256 digest did not match the manifest checksum.
   checksumMismatch,
+
+  /// Cryptographic manifest signature was missing or failed verification.
+  signatureInvalid,
 
   /// Staging, backup, or atomic POSIX `rename` failed due to an I/O error.
   ioError,
@@ -372,12 +391,19 @@ class OtaModelUpdater {
     required this.installedBaseModelVersion,
     Directory? stagingDir,
     this.backupSuffix = '.bak',
+    this.signatureVerifier,
+    this.requireSignature = false,
+    this.logger,
   })  : stagingDir = stagingDir ?? installDir,
         assert(
           installedBaseModelVersion != '',
           'installedBaseModelVersion must be non-empty',
         ),
-        assert(backupSuffix != '', 'backupSuffix must be non-empty');
+        assert(backupSuffix != '', 'backupSuffix must be non-empty'),
+        assert(
+          !requireSignature || signatureVerifier != null,
+          'signatureVerifier must be provided when requireSignature is true',
+        );
 
   static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
   static final math.Random _random = math.Random.secure();
@@ -395,6 +421,15 @@ class OtaModelUpdater {
   /// Suffix appended to the active file path when keeping the last-known-good
   /// backup (defaults to `.bak`).
   final String backupSuffix;
+
+  /// Optional cryptographic signature verifier invoked before swapping.
+  final OtaSignatureVerifier? signatureVerifier;
+
+  /// When `true`, rejects any manifest lacking a valid verified signature.
+  final bool requireSignature;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
 
   /// Returns the active destination [File] for [targetFileName].
   File activeFileFor(String targetFileName) =>
@@ -477,6 +512,16 @@ class OtaModelUpdater {
       final computedDigest = hasher.close();
       if (computedDigest != expectedDigest) {
         await _deleteIfExists(stagedFile);
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'OtaModelUpdater',
+          message: 'OTA checksum mismatch',
+          fields: <String, Object?>{
+            'target': manifest.targetFileName,
+            'version': manifest.version,
+          },
+        );
         return OtaUpdateResult.failure(
           status: OtaUpdateStatus.checksumMismatch,
           manifest: manifest,
@@ -484,6 +529,56 @@ class OtaModelUpdater {
           message: 'SHA-256 mismatch: expected $expectedDigest, '
               'got $computedDigest.',
         );
+      }
+
+      final verifier = signatureVerifier;
+      final signature = manifest.signature;
+      if (requireSignature && (signature == null || signature.trim().isEmpty)) {
+        await _deleteIfExists(stagedFile);
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'OtaModelUpdater',
+          message: 'OTA rejected: missing required signature',
+          fields: <String, Object?>{
+            'target': manifest.targetFileName,
+            'version': manifest.version,
+          },
+        );
+        return OtaUpdateResult.failure(
+          status: OtaUpdateStatus.signatureInvalid,
+          manifest: manifest,
+          computedSha256: computedDigest,
+          message: 'Manifest signature is required but missing.',
+        );
+      }
+      if (verifier != null &&
+          signature != null &&
+          signature.trim().isNotEmpty) {
+        final valid = await verifier(
+          manifest: manifest,
+          computedSha256: computedDigest,
+          signature: signature.trim(),
+        );
+        if (!valid) {
+          await _deleteIfExists(stagedFile);
+          emitVoiceLog(
+            logger,
+            level: VoiceLogLevel.warning,
+            component: 'OtaModelUpdater',
+            message: 'OTA rejected: invalid signature',
+            fields: <String, Object?>{
+              'target': manifest.targetFileName,
+              'version': manifest.version,
+            },
+          );
+          return OtaUpdateResult.failure(
+            status: OtaUpdateStatus.signatureInvalid,
+            manifest: manifest,
+            computedSha256: computedDigest,
+            message: 'Manifest signature failed verification.',
+          );
+        }
       }
 
       String? preservedBackupPath;
@@ -494,6 +589,19 @@ class OtaModelUpdater {
       }
 
       await stagedFile.rename(activeFile.path);
+
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.info,
+        component: 'OtaModelUpdater',
+        message: 'OTA artifact atomically swapped',
+        fields: <String, Object?>{
+          'target': manifest.targetFileName,
+          'version': manifest.version,
+          'bytes': sourceLength,
+          'hasBackup': preservedBackupPath != null,
+        },
+      );
 
       return OtaUpdateResult.success(
         activePath: activeFile.path,

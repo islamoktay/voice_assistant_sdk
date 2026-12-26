@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
+import 'platform_asset_extractor.dart';
+
 /// Describes a single model file bundled inside Flutter's `AssetBundle`.
 @immutable
 class AssetModelSpec {
@@ -134,9 +136,12 @@ class AssetBundleModelProvider implements ModelProvider {
     required this.targetDirectoryProvider,
     AssetBundle? assetBundle,
     this.streamLoader,
+    this.fileExtractor,
+    this.usePlatformStreamingExtractor = true,
     this.onProgress,
     this.cleanupOldVersions = true,
     this.subdirectoryName = 'voice_models',
+    this.logger,
   })  : assert(subdirectoryName != '', 'subdirectoryName must not be empty'),
         _assetBundle = assetBundle;
 
@@ -153,6 +158,15 @@ class AssetBundleModelProvider implements ModelProvider {
   /// Optional streaming asset loader used instead of [AssetBundle.load].
   final AssetStreamLoader? streamLoader;
 
+  /// Optional native zero-OOM file-to-file asset extractor (defaults to
+  /// [MethodChannelAssetExtractor] on Android/iOS when
+  /// [usePlatformStreamingExtractor] is `true`).
+  final AssetFileExtractor? fileExtractor;
+
+  /// Whether Android/iOS uses native 1 MiB chunked asset extraction instead of
+  /// buffering the entire model inside the Dart heap via [AssetBundle.load].
+  final bool usePlatformStreamingExtractor;
+
   /// Optional callback invoked during extraction with byte-level progress.
   final ValueChanged<ModelProvisioningProgress>? onProgress;
 
@@ -162,6 +176,9 @@ class AssetBundleModelProvider implements ModelProvider {
 
   /// Subdirectory under [targetDirectoryProvider] storing extracted versions.
   final String subdirectoryName;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
 
   final AssetBundle? _assetBundle;
   Future<ModelBundlePaths>? _inFlight;
@@ -212,6 +229,13 @@ class AssetBundleModelProvider implements ModelProvider {
 
     final cachedPaths = _tryLoadCachedPaths(versionDir, items);
     if (cachedPaths != null) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.debug,
+        component: 'AssetBundleModelProvider',
+        message: 'Using cached provisioned model bundle',
+        fields: <String, Object?>{'version': spec.bundleVersion},
+      );
       return cachedPaths;
     }
 
@@ -340,6 +364,82 @@ class AssetBundleModelProvider implements ModelProvider {
     IOSink? sink;
 
     try {
+      // Zero-OOM native streaming path on Android/iOS (or explicit fileExtractor).
+      final explicitExtractor = fileExtractor;
+      final useNativeDefault = explicitExtractor == null &&
+          streamLoader == null &&
+          _assetBundle == null &&
+          usePlatformStreamingExtractor &&
+          (Platform.isAndroid || Platform.isIOS);
+      final activeExtractor = explicitExtractor ??
+          (useNativeDefault ? const MethodChannelAssetExtractor().call : null);
+
+      if (activeExtractor != null) {
+        try {
+          emitVoiceLog(
+            logger,
+            level: VoiceLogLevel.info,
+            component: 'AssetBundleModelProvider',
+            message: 'Extracting asset via streaming native extractor',
+            fields: <String, Object?>{
+              'assetKey': item.assetKey,
+              'fileName': item.fileName,
+            },
+          );
+          final result = await activeExtractor(
+            assetKey: item.assetKey,
+            destPath: tmpFile.path,
+          );
+          bytesWritten = result.bytesWritten;
+          if (bytesWritten <= 0) {
+            throw StateError(
+              'Extracted asset "${item.assetKey}" (${item.fileName}) is empty.',
+            );
+          }
+          if (item.expectedSizeBytes != null &&
+              bytesWritten != item.expectedSizeBytes) {
+            throw StateError(
+              'Asset "${item.fileName}" size mismatch: expected '
+              '${item.expectedSizeBytes} bytes, got $bytesWritten bytes.',
+            );
+          }
+          final expectedSha = item.expectedSha256?.trim().toLowerCase();
+          if (expectedSha != null &&
+              result.sha256.toLowerCase() != expectedSha) {
+            throw StateError(
+              'Asset "${item.fileName}" SHA-256 mismatch: expected '
+              '$expectedSha, got ${result.sha256}.',
+            );
+          }
+          onProgress?.call(
+            ModelProvisioningProgress(
+              artifactName: item.fileName,
+              completedFiles: completedFiles,
+              totalFiles: totalFiles,
+              bytesWritten: bytesWritten,
+              totalBytes: totalBytes ?? bytesWritten,
+            ),
+          );
+          await tmpFile.rename(destFile.path);
+          return <String, Object?>{
+            'size': bytesWritten,
+            'sha256': result.sha256.toLowerCase(),
+          };
+        } on MissingPluginException {
+          if (explicitExtractor != null) {
+            rethrow;
+          }
+          emitVoiceLog(
+            logger,
+            level: VoiceLogLevel.debug,
+            component: 'AssetBundleModelProvider',
+            message:
+                'Native asset extractor unavailable; falling back to AssetBundle',
+            fields: <String, Object?>{'assetKey': item.assetKey},
+          );
+        }
+      }
+
       sink = tmpFile.openWrite(mode: FileMode.writeOnly);
 
       final loader = streamLoader;

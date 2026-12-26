@@ -348,108 +348,15 @@ class _AirlineCrewDemoAppState extends State<AirlineCrewDemoApp> {
     });
   }
 
-  void _selectCandidate(
+  Future<void> _selectCandidate(
     VoiceLowConfidence event,
     EntityCandidate candidate,
-  ) {
-    final updatedArgs = _applyFieldPath(
-      event.partialArgs,
-      event.field,
-      candidate.id,
-    );
-    final validation = _session.validator.call(
-      tool: event.tool,
-      args: updatedArgs,
-      rawTranscript: event.rawTranscript,
-      context: ScreenContext(screenId: _activeScreenId),
-    );
-
-    if (validation is ActionValidationRejected) {
-      setState(() {
-        _pendingLowConfidence = null;
-        _pendingRejected = VoiceRejected(
-          reason: validation.reason,
-          rawTranscript: event.rawTranscript,
-          message: validation.message,
-        );
-      });
-      return;
-    }
-
-    final warnings = validation is ActionValidationAllowed
-        ? validation.warnings
-        : const <String>[];
+  ) async {
     setState(() {
       _pendingLowConfidence = null;
-      _pendingDraft = VoiceActionDraft(
-        tool: event.tool,
-        args: updatedArgs,
-        rawTranscript: event.rawTranscript,
-        latency: Duration.zero,
-        warnings: warnings,
-      );
-      _statusNote = 'Resolved ${event.field} to ${candidate.displayLabel}';
+      _statusNote = 'Resolving ${event.field} to ${candidate.displayLabel}...';
     });
-  }
-
-  static Map<String, Object?> _applyFieldPath(
-    Map<String, Object?> source,
-    String path,
-    Object? value,
-  ) {
-    final copy = _deepCopyMap(source);
-    final segments = path.split('.');
-    Object? cursor = copy;
-
-    for (var i = 0; i < segments.length; i++) {
-      final segment = segments[i];
-      final isLast = i == segments.length - 1;
-      final bracketMatch = RegExp(r'^([^\[]+)\[(\d+)\]$').firstMatch(segment);
-
-      if (bracketMatch != null) {
-        final key = bracketMatch.group(1)!;
-        final index = int.parse(bracketMatch.group(2)!);
-        if (cursor is Map<String, Object?>) {
-          final list = cursor[key];
-          if (list is List<Object?> && index >= 0 && index < list.length) {
-            if (isLast) {
-              list[index] = value;
-            } else {
-              cursor = list[index];
-            }
-          }
-        }
-      } else if (cursor is Map<String, Object?>) {
-        if (isLast) {
-          cursor[segment] = value;
-        } else {
-          cursor = cursor[segment];
-        }
-      }
-    }
-    return copy;
-  }
-
-  static Map<String, Object?> _deepCopyMap(Map<String, Object?> source) {
-    final out = <String, Object?>{};
-    for (final entry in source.entries) {
-      out[entry.key] = _deepCopyValue(entry.value);
-    }
-    return out;
-  }
-
-  static Object? _deepCopyValue(Object? value) {
-    if (value is Map<Object?, Object?>) {
-      final out = <String, Object?>{};
-      for (final entry in value.entries) {
-        out['${entry.key}'] = _deepCopyValue(entry.value);
-      }
-      return out;
-    }
-    if (value is List<Object?>) {
-      return value.map(_deepCopyValue).toList(growable: true);
-    }
-    return value;
+    await _session.controller.sdk.resolveLowConfidence(event, candidate);
   }
 
   Set<String> _warningFieldsFor(VoiceActionDraft draft) {

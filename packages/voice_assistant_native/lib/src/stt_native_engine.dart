@@ -888,7 +888,7 @@ class WhisperCppNativeSttDriver implements NativeSttDriver {
 /// `task="transcribe"` unconditionally enforced) as the provisional pre-T07
 /// runtime. Pass a custom [driverFactory] (or [worker]) to swap in
 /// `sherpa_onnx` or share a single worker isolate across LLM, STT, and VAD.
-class SttNativeEngine implements SttEngine {
+class SttNativeEngine implements SttEngine, CancellableEngine {
   /// Creates an [SttNativeEngine].
   SttNativeEngine({
     this.libraryPath,
@@ -896,6 +896,7 @@ class SttNativeEngine implements SttEngine {
     NativeWorkerIsolate? worker,
     this.validateModelFiles = true,
     Duration? inferenceTimeoutOverride,
+    this.logger,
   })  : _driverFactory = driverFactory,
         _externalWorker = worker,
         _ownsWorker = worker == null,
@@ -907,6 +908,9 @@ class SttNativeEngine implements SttEngine {
   /// Whether [load] validates that the model file exists and is non-empty
   /// before dispatching to the worker isolate.
   final bool validateModelFiles;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
 
   final NativeSttDriverFactory _driverFactory;
   final NativeWorkerIsolate? _externalWorker;
@@ -949,6 +953,17 @@ class SttNativeEngine implements SttEngine {
 
     _config = config;
     _isLoaded = true;
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'SttNativeEngine',
+      message: 'STT model loaded',
+      fields: <String, Object?>{
+        'cpuThreads': config.cpuThreads,
+        'useGpu': config.useGpu,
+        'forcedLanguage': config.forcedLanguage ?? 'auto',
+      },
+    );
   }
 
   @override
@@ -1021,6 +1036,9 @@ class SttNativeEngine implements SttEngine {
     (_worker ?? _externalWorker)?.requestAbort();
   }
 
+  @override
+  void cancelActiveOperation() => cancelActiveTranscription();
+
   /// Releases loaded STT model weights while keeping the engine reloadable.
   Future<void> unload() async {
     _isLoaded = false;
@@ -1078,6 +1096,7 @@ class SttNativeEngine implements SttEngine {
     final spawned = await NativeWorkerIsolate.spawn(
       sttDriverFactory: _driverFactory,
       sttLibraryPath: libraryPath,
+      logger: logger,
     );
     if (_isDisposed) {
       await spawned.dispose();

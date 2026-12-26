@@ -14,12 +14,14 @@ import 'contracts/entity_resolver.dart';
 import 'contracts/model_provider.dart';
 import 'contracts/pii_redactor.dart';
 import 'contracts/telemetry_store.dart';
+import 'engines/cancellable_engine.dart';
 import 'engines/llm_engine.dart';
 import 'engines/prompt_template_formatter.dart';
 import 'engines/stt_engine.dart';
 import 'engines/vad_engine.dart';
 import 'events/voice_event.dart';
 import 'grammar/schema_gbnf_compiler.dart';
+import 'logging/voice_logger.dart';
 import 'normalizers/fuzzy_catalog_entity_resolver.dart';
 import 'routing/tier1_intent_router.dart';
 import 'updates/rollback_watchdog.dart';
@@ -105,6 +107,7 @@ class VoiceAssistantSdk {
     this.modelFileValidator,
     this.validateModelFiles = true,
     this.rollbackWatchdog,
+    this.logger,
     bool killSwitchEnabled = false,
   }) : _killSwitchEnabled = killSwitchEnabled {
     final captureEvents = audioInputAdapter?.captureEvents;
@@ -172,8 +175,14 @@ class VoiceAssistantSdk {
   /// the remote kill-switch flag. Lifecycle is owned by the caller.
   final RollbackWatchdog? rollbackWatchdog;
 
+  /// Optional structured diagnostic logger for pipeline and lifecycle events.
+  final VoiceLogger? logger;
+
   final StreamController<VoiceEvent> _eventController =
       StreamController<VoiceEvent>.broadcast();
+
+  final Map<String, _CachedScreenGrammar> _grammarCache =
+      <String, _CachedScreenGrammar>{};
 
   StreamSubscription<AudioCaptureEvent>? _audioEventsSubscription;
   Timer? _idleUnloadTimer;
@@ -220,6 +229,22 @@ class VoiceAssistantSdk {
     }
 
     try {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.info,
+        component: 'VoiceAssistantSdk',
+        message: 'Initializing SDK',
+        fields: <String, Object?>{
+          'validateModelFiles': validateModelFiles,
+          'hasVad': vadEngine != null,
+          'hasStt': sttEngine != null,
+          'hasLlm': llmEngine != null,
+          'cpuThreads': config.cpuThreads,
+          'maxContextTokens': config.maxContextTokens,
+          'maxOutputTokens': config.maxOutputTokens,
+        },
+      );
+
       final resolved = await modelProvider.resolvePaths();
       if (_state == VoiceSessionState.disposed) {
         return;
@@ -235,25 +260,51 @@ class VoiceAssistantSdk {
 
       _resolvedModels = resolved;
 
-      final vad = vadEngine;
-      final vadPath = resolved.vadModelPath;
-      if (vad != null && vadPath != null) {
-        await vad.load(vadPath);
-        if (_state == VoiceSessionState.disposed) {
-          return;
+      await rollbackWatchdog?.beginLoadAttempt();
+      try {
+        final vad = vadEngine;
+        final vadPath = resolved.vadModelPath;
+        if (vad != null && vadPath != null) {
+          await vad.load(vadPath);
+          if (_state == VoiceSessionState.disposed) {
+            return;
+          }
+        }
+
+        final stt = sttEngine;
+        if (stt != null) {
+          await stt.load(resolved.sttModelPath, config: config);
+          if (_state == VoiceSessionState.disposed) {
+            return;
+          }
+        }
+      } finally {
+        if (_state != VoiceSessionState.disposed) {
+          await rollbackWatchdog?.completeLoadAttempt();
         }
       }
 
-      final stt = sttEngine;
-      if (stt != null) {
-        await stt.load(resolved.sttModelPath, config: config);
-        if (_state == VoiceSessionState.disposed) {
-          return;
-        }
+      await purgeExpiredTelemetry();
+      if (_state == VoiceSessionState.disposed) {
+        return;
       }
 
       _setState(VoiceSessionState.ready);
-    } catch (error) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.info,
+        component: 'VoiceAssistantSdk',
+        message: 'SDK ready',
+      );
+    } catch (error, stackTrace) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.error,
+        component: 'VoiceAssistantSdk',
+        message: 'SDK initialization failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
       if (_state != VoiceSessionState.disposed) {
         await rollbackWatchdog?.recordLoadFailure(cause: error);
         if (_state != VoiceSessionState.disposed) {
@@ -264,16 +315,147 @@ class VoiceAssistantSdk {
     }
   }
 
+  /// Unloads active LLM weights, re-resolves [modelProvider], re-validates
+  /// local artifacts, and reloads VAD/STT engines cleanly (for example, after
+  /// an [OtaModelUpdater] swap or [RollbackWatchdog] revert).
+  Future<void> reloadModels() async {
+    _ensureNotDisposed();
+    if (_state == VoiceSessionState.listening ||
+        _state == VoiceSessionState.processing) {
+      throw StateError(
+        'Cannot reloadModels() while SDK is $_state.',
+      );
+    }
+
+    _cancelIdleUnloadTimer();
+    _grammarCache.clear();
+
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'VoiceAssistantSdk',
+      message: 'Reloading models from ModelProvider',
+    );
+
+    final llm = llmEngine;
+    if (llm != null && llm.isLoaded) {
+      await llm.unload();
+    }
+
+    try {
+      final resolved = await modelProvider.resolvePaths();
+      if (_state == VoiceSessionState.disposed) {
+        return;
+      }
+
+      if (validateModelFiles) {
+        final validator = modelFileValidator ?? _defaultValidateModelFiles;
+        await validator(resolved);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+      }
+
+      _resolvedModels = resolved;
+
+      await rollbackWatchdog?.beginLoadAttempt();
+      try {
+        final vad = vadEngine;
+        final vadPath = resolved.vadModelPath;
+        if (vad != null && vadPath != null) {
+          await vad.load(vadPath);
+          if (_state == VoiceSessionState.disposed) {
+            return;
+          }
+        }
+
+        final stt = sttEngine;
+        if (stt != null) {
+          await stt.load(resolved.sttModelPath, config: config);
+          if (_state == VoiceSessionState.disposed) {
+            return;
+          }
+        }
+      } finally {
+        if (_state != VoiceSessionState.disposed) {
+          await rollbackWatchdog?.completeLoadAttempt();
+        }
+      }
+
+      _setState(VoiceSessionState.ready);
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.info,
+        component: 'VoiceAssistantSdk',
+        message: 'Models reloaded successfully',
+      );
+    } catch (error, stackTrace) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.error,
+        component: 'VoiceAssistantSdk',
+        message: 'Model reload failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (_state != VoiceSessionState.disposed) {
+        await rollbackWatchdog?.recordLoadFailure(cause: error);
+        if (_state != VoiceSessionState.disposed) {
+          _setState(VoiceSessionState.error);
+        }
+      }
+      rethrow;
+    }
+  }
+
+  /// Runs a best-effort purge of expired telemetry deltas in [telemetryStore].
+  Future<void> purgeExpiredTelemetry() async {
+    try {
+      await telemetryStore.purgeExpired();
+    } catch (error, stackTrace) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.warning,
+        component: 'VoiceAssistantSdk',
+        message: 'Failed to purge expired telemetry deltas',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
   /// Updates the active screen context used to scope SIP and GBNF grammars.
   ///
   /// Any in-flight inference started under the previous screen context is
-  /// marked stale and its output is dropped.
+  /// marked stale, cooperatively cancelled on [CancellableEngine]s, and its
+  /// output is dropped.
   void setActiveContext(ScreenContext context) {
     _ensureNotDisposed();
     _activeContext = context;
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.debug,
+      component: 'VoiceAssistantSdk',
+      message: 'Active screen context updated',
+      fields: <String, Object?>{'screenId': context.screenId},
+    );
     if (_state == VoiceSessionState.processing) {
       _activeRequestId++;
+      _cancelActiveEngines();
     }
+  }
+
+  /// Aborts an active PTT listening session (for example, when the host app
+  /// moves to the background) and emits [VoiceRejected] with
+  /// [VoiceRejectionReason.audioInterrupted].
+  Future<void> abortListening({String? message}) async {
+    if (_state != VoiceSessionState.listening) {
+      return;
+    }
+    await _abortListening(
+      reason: VoiceRejectionReason.audioInterrupted,
+      message: message ?? 'Capture aborted.',
+    );
   }
 
   /// Begins push-to-talk capture using [audioInputAdapter] when configured.
@@ -372,6 +554,20 @@ class VoiceAssistantSdk {
     _currentProcessingRequestId = requestId;
     _setState(VoiceSessionState.processing);
 
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.debug,
+      component: 'VoiceAssistantSdk',
+      message: 'Processing PCM utterance',
+      fields: <String, Object?>{
+        'requestId': requestId,
+        'sampleCount': samples.length,
+        'sampleRateHz': sampleRateHz,
+        'durationMs': durationMs,
+        'screenId': requestContext?.screenId ?? _globalScreenId,
+      },
+    );
+
     final normalizedSamples = sampleRateHz == PcmResampler.targetSampleRateHz
         ? samples
         : PcmResampler.resample(
@@ -396,6 +592,17 @@ class VoiceAssistantSdk {
       if (_state != VoiceSessionState.disposed &&
           _currentProcessingRequestId == requestId) {
         _activeRequestId++;
+        _cancelActiveEngines();
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'VoiceAssistantSdk',
+          message: 'Inference timed out',
+          fields: <String, Object?>{
+            'requestId': requestId,
+            'timeoutMs': config.inferenceTimeout.inMilliseconds,
+          },
+        );
         _setState(VoiceSessionState.ready);
         _emit(
           VoiceRejected(
@@ -490,6 +697,17 @@ class VoiceAssistantSdk {
       if (_state != VoiceSessionState.disposed &&
           _currentProcessingRequestId == requestId) {
         _activeRequestId++;
+        _cancelActiveEngines();
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'VoiceAssistantSdk',
+          message: 'Transcript inference timed out',
+          fields: <String, Object?>{
+            'requestId': requestId,
+            'timeoutMs': config.inferenceTimeout.inMilliseconds,
+          },
+        );
         _setState(VoiceSessionState.ready);
         _emit(
           VoiceRejected(
@@ -500,6 +718,96 @@ class VoiceAssistantSdk {
           ),
         );
       }
+    } finally {
+      if (_currentProcessingRequestId == requestId) {
+        _currentProcessingRequestId = null;
+        if (_state == VoiceSessionState.processing) {
+          _setState(VoiceSessionState.ready);
+        }
+      }
+    }
+  }
+
+  /// Applies a user-selected [EntityCandidate] for a prior [VoiceLowConfidence]
+  /// event, resolves any remaining unresolved `entityFields` in order, runs the
+  /// host [actionValidator], and emits the next [VoiceLowConfidence],
+  /// [VoiceRejected], or final [VoiceActionDraft].
+  Future<void> resolveLowConfidence(
+    VoiceLowConfidence event,
+    EntityCandidate selected,
+  ) async {
+    _ensureNotDisposed();
+    if (_state == VoiceSessionState.uninitialized) {
+      throw StateError(
+        'Call initialize() before calling resolveLowConfidence().',
+      );
+    }
+    if (_state == VoiceSessionState.processing) {
+      throw StateError(
+        'VoiceAssistantSdk is already processing an utterance.',
+      );
+    }
+    if (killSwitchEnabled) {
+      _emitKillSwitchRejected();
+      return;
+    }
+
+    final requestId = ++_activeRequestId;
+    final requestContext = _activeContext;
+    final stopwatch = Stopwatch()..start();
+    _currentProcessingRequestId = requestId;
+    _setState(VoiceSessionState.processing);
+
+    bool isStale() =>
+        _state == VoiceSessionState.disposed || requestId != _activeRequestId;
+
+    try {
+      final screenId = requestContext?.screenId ?? _globalScreenId;
+      final actions = actionRegistry.actionsForScreen(screenId);
+      ActionSchema? schema;
+      for (final action in actions) {
+        if (action.name == event.tool) {
+          schema = action;
+          break;
+        }
+      }
+
+      if (schema == null) {
+        _rejectIfCurrent(
+          requestId,
+          reason: VoiceRejectionReason.outOfDomain,
+          rawTranscript: event.rawTranscript,
+          message: 'Tool "${event.tool}" is not available on active screen.',
+        );
+        return;
+      }
+
+      final updatedArgs = _deepCopyMap(event.partialArgs);
+      final applied = _applyValueAtPath(updatedArgs, event.field, selected.id);
+      if (!applied) {
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'VoiceAssistantSdk',
+          message: 'Failed to apply selected entity candidate path',
+          fields: <String, Object?>{
+            'tool': event.tool,
+            'field': event.field,
+            'candidateId': selected.id,
+          },
+        );
+      }
+
+      await _finalizeCandidateAction(
+        requestId: requestId,
+        schema: schema,
+        args: updatedArgs,
+        rawTranscript: event.rawTranscript,
+        requestContext: requestContext,
+        stopwatch: stopwatch,
+        isStale: isStale,
+        resumeAfterConcretePath: event.field,
+      );
     } finally {
       if (_currentProcessingRequestId == requestId) {
         _currentProcessingRequestId = null;
@@ -606,17 +914,46 @@ class VoiceAssistantSdk {
     }
 
     _activeRequestId++;
+    _cancelActiveEngines();
     _cancelIdleUnloadTimer();
+    _grammarCache.clear();
     await _audioEventsSubscription?.cancel();
     _audioEventsSubscription = null;
 
     _setState(VoiceSessionState.disposed);
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'VoiceAssistantSdk',
+      message: 'Disposing SDK',
+    );
 
     await audioInputAdapter?.dispose();
     await vadEngine?.dispose();
     await sttEngine?.dispose();
     await llmEngine?.dispose();
     await _eventController.close();
+  }
+
+  void _cancelActiveEngines() {
+    final vad = vadEngine;
+    if (vad is CancellableEngine) {
+      try {
+        (vad as CancellableEngine).cancelActiveOperation();
+      } catch (_) {}
+    }
+    final stt = sttEngine;
+    if (stt is CancellableEngine) {
+      try {
+        (stt as CancellableEngine).cancelActiveOperation();
+      } catch (_) {}
+    }
+    final llm = llmEngine;
+    if (llm is CancellableEngine) {
+      try {
+        (llm as CancellableEngine).cancelActiveOperation();
+      } catch (_) {}
+    }
   }
 
   Future<void> _runPipeline({
@@ -641,11 +978,27 @@ class VoiceAssistantSdk {
     }
 
     var speechSamples = samples;
+    Duration? vadDuration;
     final vad = vadEngine;
     if (vad != null) {
+      final vadSw = Stopwatch()..start();
       speechSamples = await vad.trimSilence(
         samples,
         sampleRateHz: sampleRateHz,
+      );
+      vadSw.stop();
+      vadDuration = vadSw.elapsed;
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.debug,
+        component: 'VoiceAssistantSdk',
+        message: 'VAD trimSilence complete',
+        fields: <String, Object?>{
+          'requestId': requestId,
+          'inputSamples': samples.length,
+          'outputSamples': speechSamples.length,
+          'vadMs': vadDuration.inMilliseconds,
+        },
       );
       if (isStale()) {
         return;
@@ -661,16 +1014,31 @@ class VoiceAssistantSdk {
       }
     }
 
+    final sttSw = Stopwatch()..start();
     final transcription = await stt.transcribe(
       speechSamples,
       sampleRateHz: sampleRateHz,
       forcedLanguage: config.forcedLanguage,
     );
+    sttSw.stop();
+    final sttDuration = sttSw.elapsed;
     if (isStale()) {
       return;
     }
 
     final rawTranscript = transcription.text.trim();
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'VoiceAssistantSdk',
+      message: 'STT transcription complete',
+      fields: <String, Object?>{
+        'requestId': requestId,
+        'language': transcription.language ?? 'unknown',
+        'transcriptChars': rawTranscript.length,
+        'sttMs': sttDuration.inMilliseconds,
+      },
+    );
     if (rawTranscript.isEmpty) {
       _rejectIfCurrent(
         requestId,
@@ -686,6 +1054,8 @@ class VoiceAssistantSdk {
       requestId: requestId,
       requestContext: requestContext,
       stopwatch: stopwatch,
+      vadDuration: vadDuration,
+      sttDuration: sttDuration,
     );
   }
 
@@ -694,6 +1064,8 @@ class VoiceAssistantSdk {
     required int requestId,
     required ScreenContext? requestContext,
     required Stopwatch stopwatch,
+    Duration? vadDuration,
+    Duration? sttDuration,
   }) async {
     bool isStale() =>
         _state == VoiceSessionState.disposed || requestId != _activeRequestId;
@@ -704,20 +1076,58 @@ class VoiceAssistantSdk {
       for (final action in actions) action.name: action,
     };
 
+    final tier1Sw = Stopwatch()..start();
     final tier1Match = tier1IntentRouter.match(rawTranscript, actions);
+    tier1Sw.stop();
+    final tier1Duration = tier1Sw.elapsed;
+
     if (tier1Match != null) {
       final matchedSchema = actionsByName[tier1Match.tool];
       if (matchedSchema != null) {
-        await _finalizeCandidateAction(
-          requestId: requestId,
-          schema: matchedSchema,
-          args: _deepCopyMap(tier1Match.args),
-          rawTranscript: rawTranscript,
-          requestContext: requestContext,
-          stopwatch: stopwatch,
-          isStale: isStale,
+        final coercedArgs = _deepCopyMap(tier1Match.args);
+        final coercionError = _coerceAndValidateTier1Args(
+          coercedArgs,
+          matchedSchema.parametersSchema,
+          path: '${matchedSchema.name}.args',
         );
-        return;
+        if (coercionError == null) {
+          emitVoiceLog(
+            logger,
+            level: VoiceLogLevel.info,
+            component: 'VoiceAssistantSdk',
+            message: 'Tier-1 fast-path match',
+            fields: <String, Object?>{
+              'requestId': requestId,
+              'tool': matchedSchema.name,
+              'score': tier1Match.score,
+              'tier1Ms': tier1Duration.inMilliseconds,
+            },
+          );
+          await _finalizeCandidateAction(
+            requestId: requestId,
+            schema: matchedSchema,
+            args: coercedArgs,
+            rawTranscript: rawTranscript,
+            requestContext: requestContext,
+            stopwatch: stopwatch,
+            isStale: isStale,
+            vadDuration: vadDuration,
+            sttDuration: sttDuration,
+            tier1Duration: tier1Duration,
+          );
+          return;
+        }
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.debug,
+          component: 'VoiceAssistantSdk',
+          message: 'Tier-1 match failed type coercion; falling back to LLM',
+          fields: <String, Object?>{
+            'requestId': requestId,
+            'tool': matchedSchema.name,
+            'reason': coercionError,
+          },
+        );
       }
     }
 
@@ -732,6 +1142,7 @@ class VoiceAssistantSdk {
       return;
     }
 
+    final llmSw = Stopwatch()..start();
     if (!llm.isLoaded) {
       final models = _resolvedModels;
       if (models == null) {
@@ -743,8 +1154,12 @@ class VoiceAssistantSdk {
         );
         return;
       }
+      await rollbackWatchdog?.beginLoadAttempt();
       try {
         await llm.load(models, config);
+        if (!isStale()) {
+          await rollbackWatchdog?.completeLoadAttempt();
+        }
       } catch (error) {
         final rollback =
             await rollbackWatchdog?.recordLoadFailure(cause: error);
@@ -754,7 +1169,11 @@ class VoiceAssistantSdk {
         if (rollback == null || !rollback.reverted) {
           rethrow;
         }
+        await rollbackWatchdog?.beginLoadAttempt();
         await llm.load(models, config);
+        if (!isStale()) {
+          await rollbackWatchdog?.completeLoadAttempt();
+        }
       }
       if (isStale()) {
         return;
@@ -762,7 +1181,7 @@ class VoiceAssistantSdk {
     }
     _resetIdleUnloadTimer();
 
-    final compiledGrammar = schemaGbnfCompiler.compile(screenId, actions);
+    final compiledGrammar = _compileOrGetCachedGrammar(screenId, actions);
     final prompt = promptTemplateFormatter.format(
       systemPromptSchema: compiledGrammar.systemPromptSchema,
       transcript: rawTranscript,
@@ -775,12 +1194,27 @@ class VoiceAssistantSdk {
       LlmGenerationRequest(
         prompt: prompt,
         grammarGbnf: compiledGrammar.gbnf,
+        maxTokens: config.maxOutputTokens,
       ),
     );
+    llmSw.stop();
+    final llmDuration = llmSw.elapsed;
     if (isStale()) {
       return;
     }
     _resetIdleUnloadTimer();
+
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'VoiceAssistantSdk',
+      message: 'Tier-2 LLM generation complete',
+      fields: <String, Object?>{
+        'requestId': requestId,
+        'tokens': generation.tokensGenerated,
+        'llmMs': llmDuration.inMilliseconds,
+      },
+    );
 
     final parsed = _parseAndValidateLlmOutput(
       rawOutput: generation.text,
@@ -805,7 +1239,59 @@ class VoiceAssistantSdk {
       requestContext: requestContext,
       stopwatch: stopwatch,
       isStale: isStale,
+      vadDuration: vadDuration,
+      sttDuration: sttDuration,
+      tier1Duration: tier1Duration,
+      llmDuration: llmDuration,
     );
+  }
+
+  CompiledScreenGrammar _compileOrGetCachedGrammar(
+    String screenId,
+    List<ActionSchema> actions,
+  ) {
+    final fingerprint = _computeActionFingerprint(actions);
+    final cached = _grammarCache[screenId];
+    if (cached != null && cached.fingerprint == fingerprint) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.debug,
+        component: 'VoiceAssistantSdk',
+        message: 'GBNF grammar cache hit',
+        fields: <String, Object?>{'screenId': screenId},
+      );
+      return cached.grammar;
+    }
+
+    final compiled = schemaGbnfCompiler.compile(screenId, actions);
+    _grammarCache[screenId] = _CachedScreenGrammar(
+      fingerprint: fingerprint,
+      grammar: compiled,
+    );
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.debug,
+      component: 'VoiceAssistantSdk',
+      message: 'GBNF grammar compiled and cached',
+      fields: <String, Object?>{
+        'screenId': screenId,
+        'tools': compiled.allowedToolNames.length,
+        'gbnfChars': compiled.gbnf.length,
+      },
+    );
+    return compiled;
+  }
+
+  static String _computeActionFingerprint(List<ActionSchema> actions) {
+    final payload = <Map<String, Object?>>[
+      for (final action in actions)
+        <String, Object?>{
+          'name': action.name,
+          'description': action.description,
+          'schema': action.parametersSchema,
+        },
+    ];
+    return jsonEncode(payload);
   }
 
   Future<void> _finalizeCandidateAction({
@@ -816,34 +1302,64 @@ class VoiceAssistantSdk {
     required ScreenContext? requestContext,
     required Stopwatch stopwatch,
     required bool Function() isStale,
+    Duration? vadDuration,
+    Duration? sttDuration,
+    Duration? tier1Duration,
+    Duration? llmDuration,
+    String? resumeAfterConcretePath,
   }) async {
+    Duration? entityDuration;
     final resolver = entityResolver;
     if (resolver != null && schema.entityFields.isNotEmpty) {
+      final entitySw = Stopwatch()..start();
+      final resumeState = resumeAfterConcretePath == null
+          ? null
+          : _ResumeCursor(targetPath: resumeAfterConcretePath);
       final lowConfidenceEvent = await _resolveEntityFields(
         resolver: resolver,
         schema: schema,
         args: args,
         rawTranscript: rawTranscript,
         isStale: isStale,
+        resumeCursor: resumeState,
       );
+      entitySw.stop();
+      entityDuration = entitySw.elapsed;
       if (isStale()) {
         return;
       }
       if (lowConfidenceEvent != null) {
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.info,
+          component: 'VoiceAssistantSdk',
+          message: 'Entity disambiguation required',
+          fields: <String, Object?>{
+            'requestId': requestId,
+            'tool': schema.name,
+            'field': lowConfidenceEvent.field,
+            'candidates': lowConfidenceEvent.candidates.length,
+            'entityMs': entityDuration.inMilliseconds,
+          },
+        );
         _emitAfterReady(requestId, lowConfidenceEvent);
         return;
       }
     }
 
+    Duration? validationDuration;
     var warnings = const <String>[];
     final validator = actionValidator;
     if (validator != null) {
+      final valSw = Stopwatch()..start();
       final validation = await validator(
         tool: schema.name,
         args: _deepFreezeMap(args),
         rawTranscript: rawTranscript,
         context: requestContext,
       );
+      valSw.stop();
+      validationDuration = valSw.elapsed;
       if (isStale()) {
         return;
       }
@@ -861,14 +1377,39 @@ class VoiceAssistantSdk {
       }
     }
 
+    final total = stopwatch.elapsed;
+    final timings = VoiceStageTimings(
+      vad: vadDuration,
+      stt: sttDuration,
+      tier1: tier1Duration,
+      llm: llmDuration,
+      entityResolution: entityDuration,
+      validation: validationDuration,
+      total: total,
+    );
+
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'VoiceAssistantSdk',
+      message: 'Draft emitted',
+      fields: <String, Object?>{
+        'requestId': requestId,
+        'tool': schema.name,
+        'warnings': warnings.length,
+        ...timings.toMillisecondsMap(),
+      },
+    );
+
     _emitAfterReady(
       requestId,
       VoiceActionDraft(
         tool: schema.name,
         args: _deepFreezeMap(args),
         rawTranscript: rawTranscript,
-        latency: stopwatch.elapsed,
+        latency: total,
         warnings: warnings,
+        stageTimings: timings,
       ),
     );
   }
@@ -879,6 +1420,7 @@ class VoiceAssistantSdk {
     required Map<String, Object?> args,
     required String rawTranscript,
     required bool Function() isStale,
+    _ResumeCursor? resumeCursor,
   }) async {
     for (final fieldPath in schema.entityFields) {
       final segments = fieldPath
@@ -899,6 +1441,7 @@ class VoiceAssistantSdk {
         concretePath: '',
         rawTranscript: rawTranscript,
         isStale: isStale,
+        resumeCursor: resumeCursor,
       );
       if (isStale()) {
         return null;
@@ -920,6 +1463,7 @@ class VoiceAssistantSdk {
     required String concretePath,
     required String rawTranscript,
     required bool Function() isStale,
+    _ResumeCursor? resumeCursor,
   }) async {
     final rawSegment = segments[segmentIndex];
     final isArray = rawSegment.endsWith('[]');
@@ -938,6 +1482,12 @@ class VoiceAssistantSdk {
         final itemPath = '$nextPrefix[$i]';
         if (isLeaf) {
           if (item is! String) {
+            continue;
+          }
+          if (resumeCursor != null && !resumeCursor.passedTarget) {
+            if (itemPath == resumeCursor.targetPath) {
+              resumeCursor.passedTarget = true;
+            }
             continue;
           }
           final resolution = await resolver.resolve(
@@ -970,6 +1520,7 @@ class VoiceAssistantSdk {
             concretePath: itemPath,
             rawTranscript: rawTranscript,
             isStale: isStale,
+            resumeCursor: resumeCursor,
           );
           if (isStale()) {
             return null;
@@ -984,6 +1535,12 @@ class VoiceAssistantSdk {
 
     if (isLeaf) {
       if (currentValue is! String) {
+        return null;
+      }
+      if (resumeCursor != null && !resumeCursor.passedTarget) {
+        if (nextPrefix == resumeCursor.targetPath) {
+          resumeCursor.passedTarget = true;
+        }
         return null;
       }
       final resolution = await resolver.resolve(
@@ -1017,7 +1574,127 @@ class VoiceAssistantSdk {
         concretePath: nextPrefix,
         rawTranscript: rawTranscript,
         isStale: isStale,
+        resumeCursor: resumeCursor,
       );
+    }
+    return null;
+  }
+
+  static bool _applyValueAtPath(
+    Map<String, Object?> root,
+    String concretePath,
+    Object? newValue,
+  ) {
+    final segments = concretePath
+        .split('.')
+        .where((String s) => s.isNotEmpty)
+        .toList(growable: false);
+    if (segments.isEmpty) {
+      return false;
+    }
+
+    final arraySegPattern = RegExp(r'^([^[]+)\[(\d+)\]$');
+    Object? cursor = root;
+    for (var i = 0; i < segments.length; i++) {
+      final seg = segments[i];
+      final isLast = i == segments.length - 1;
+      final match = arraySegPattern.firstMatch(seg);
+      if (match != null) {
+        if (cursor is! Map<String, Object?>) {
+          return false;
+        }
+        final list = cursor[match.group(1)!];
+        final index = int.parse(match.group(2)!);
+        if (list is! List<Object?> || index < 0 || index >= list.length) {
+          return false;
+        }
+        if (isLast) {
+          list[index] = newValue;
+          return true;
+        }
+        cursor = list[index];
+      } else {
+        if (cursor is! Map<String, Object?>) {
+          return false;
+        }
+        if (isLast) {
+          cursor[seg] = newValue;
+          return true;
+        }
+        cursor = cursor[seg];
+      }
+    }
+    return false;
+  }
+
+  /// Coerces and validates only the keys **present** in Tier-1 [args] against
+  /// [schema] numeric/boolean types without rejecting omitted `required` keys
+  /// or localized string enum/pattern captures (e.g., `"stok"` vs `"inventory"`).
+  String? _coerceAndValidateTier1Args(
+    Map<String, Object?> args,
+    Map<String, Object?> schema, {
+    required String path,
+  }) {
+    final rawProps = schema['properties'];
+    if (rawProps is! Map<Object?, Object?>) {
+      return null;
+    }
+    for (final key in args.keys.toList(growable: false)) {
+      final propSchema = rawProps[key];
+      if (propSchema is! Map<String, Object?>) {
+        continue;
+      }
+      final val = args[key];
+      final type = propSchema['type'];
+      final fieldPath = '$path.$key';
+
+      if (type == 'integer') {
+        if (val is String) {
+          final parsed = int.tryParse(val.trim());
+          if (parsed == null) {
+            return 'Could not coerce "$val" to integer at "$fieldPath".';
+          }
+          args[key] = parsed;
+        }
+        final error = _validateInteger(args[key], propSchema, fieldPath);
+        if (error != null) {
+          return error;
+        }
+      } else if (type == 'number') {
+        if (val is String) {
+          final parsed = double.tryParse(val.trim());
+          if (parsed == null || !parsed.isFinite) {
+            return 'Could not coerce "$val" to number at "$fieldPath".';
+          }
+          args[key] = parsed;
+        }
+        final error = _validateNumber(args[key], propSchema, fieldPath);
+        if (error != null) {
+          return error;
+        }
+      } else if (type == 'boolean') {
+        if (val is String) {
+          final lower = val.trim().toLowerCase();
+          if (lower == 'true') {
+            args[key] = true;
+          } else if (lower == 'false') {
+            args[key] = false;
+          } else {
+            return 'Could not coerce "$val" to boolean at "$fieldPath".';
+          }
+        } else if (val is! bool) {
+          return 'Expected boolean at "$fieldPath", got ${val.runtimeType}.';
+        }
+      } else if (type == 'object' && val is Map<String, Object?>) {
+        final error = _coerceAndValidateTier1Args(
+          val,
+          propSchema,
+          path: fieldPath,
+        );
+        if (error != null) {
+          return error;
+        }
+      }
     }
     return null;
   }
@@ -1117,6 +1794,7 @@ class VoiceAssistantSdk {
       'array' => _validateArray(value, schema, path),
       'string' => _validateString(value, schema, path),
       'integer' => _validateInteger(value, schema, path),
+      'number' => _validateNumber(value, schema, path),
       'boolean' => value is bool
           ? null
           : 'Expected boolean at "$path", got ${value.runtimeType}.',
@@ -1217,6 +1895,18 @@ class VoiceAssistantSdk {
       return 'Value "$value" at "$path" does not match pattern /$rawPattern/.';
     }
 
+    final minLength = schema['minLength'];
+    if (minLength is int && value.runes.length < minLength) {
+      return 'String at "$path" must have length >= $minLength, '
+          'got ${value.runes.length}.';
+    }
+
+    final maxLength = schema['maxLength'];
+    if (maxLength is int && value.runes.length > maxLength) {
+      return 'String at "$path" must have length <= $maxLength, '
+          'got ${value.runes.length}.';
+    }
+
     return null;
   }
 
@@ -1232,6 +1922,33 @@ class VoiceAssistantSdk {
     final minimum = schema['minimum'];
     if (minimum is int && value < minimum) {
       return 'Value $value at "$path" must be >= $minimum.';
+    }
+
+    final maximum = schema['maximum'];
+    if (maximum is int && value > maximum) {
+      return 'Value $value at "$path" must be <= $maximum.';
+    }
+
+    return null;
+  }
+
+  String? _validateNumber(
+    Object? value,
+    Map<String, Object?> schema,
+    String path,
+  ) {
+    if (value is! num || !value.isFinite) {
+      return 'Expected finite number at "$path", got ${value.runtimeType}.';
+    }
+
+    final minimum = schema['minimum'];
+    if (minimum is num && value < minimum) {
+      return 'Value $value at "$path" must be >= $minimum.';
+    }
+
+    final maximum = schema['maximum'];
+    if (maximum is num && value > maximum) {
+      return 'Value $value at "$path" must be <= $maximum.';
     }
 
     return null;
@@ -1311,6 +2028,18 @@ class VoiceAssistantSdk {
     required String rawTranscript,
     String? message,
   }) {
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'VoiceAssistantSdk',
+      message: 'Utterance rejected',
+      fields: <String, Object?>{
+        'requestId': requestId,
+        'reason': reason.name,
+        'transcriptChars': rawTranscript.length,
+        if (message != null) 'detail': message,
+      },
+    );
     _emitAfterReady(
       requestId,
       VoiceRejected(
@@ -1454,4 +2183,21 @@ final class _ParsedLlmOutput {
   final Map<String, Object?>? args;
   final VoiceRejectionReason? rejectionReason;
   final String? rejectionMessage;
+}
+
+final class _CachedScreenGrammar {
+  const _CachedScreenGrammar({
+    required this.fingerprint,
+    required this.grammar,
+  });
+
+  final String fingerprint;
+  final CompiledScreenGrammar grammar;
+}
+
+final class _ResumeCursor {
+  _ResumeCursor({required this.targetPath});
+
+  final String targetPath;
+  bool passedTarget = false;
 }

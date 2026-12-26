@@ -1,3 +1,5 @@
+import 'package:voice_assistant_core/voice_assistant_core.dart';
+
 import 'llama_cpp_bindings.dart';
 import 'llama_cpp_llm_engine.dart';
 import 'native_worker_isolate.dart';
@@ -27,6 +29,7 @@ class NativeEngineBundle {
     NativeDriverFactory llamaDriverFactory = createLlamaCppNativeDriver,
     NativeSttDriverFactory sttDriverFactory = createWhisperCppSttDriver,
     NativeVadDriverFactory vadDriverFactory = createWhisperCppVadDriver,
+    VoiceLogger? logger,
   }) async {
     final worker = await NativeWorkerIsolate.spawn(
       driverFactory: llamaDriverFactory,
@@ -35,6 +38,7 @@ class NativeEngineBundle {
       libraryPath: llamaLibraryPath,
       sttLibraryPath: whisperLibraryPath,
       vadLibraryPath: includeVad ? whisperLibraryPath : null,
+      logger: logger,
     );
 
     final llmEngine = LlamaCppLlmEngine(
@@ -43,6 +47,7 @@ class NativeEngineBundle {
       worker: worker,
       validateModelFiles: validateModelFiles,
       inferenceTimeoutOverride: llmInferenceTimeoutOverride,
+      logger: logger,
     );
     final sttEngine = SttNativeEngine(
       libraryPath: whisperLibraryPath,
@@ -50,6 +55,7 @@ class NativeEngineBundle {
       worker: worker,
       validateModelFiles: validateModelFiles,
       inferenceTimeoutOverride: sttInferenceTimeoutOverride,
+      logger: logger,
     );
     final vadEngine = includeVad
         ? SileroVadEngine(
@@ -58,6 +64,7 @@ class NativeEngineBundle {
             driverFactory: vadDriverFactory,
             worker: worker,
             validateModelFiles: validateModelFiles,
+            logger: logger,
           )
         : null;
 

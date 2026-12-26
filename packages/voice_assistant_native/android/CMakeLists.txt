@@ -29,6 +29,14 @@ if(DEFINED LLAMA_CPP_DIR AND EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
 
   add_subdirectory("${LLAMA_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama_cpp")
 
+  if(EXISTS "${LLAMA_CPP_DIR}/include/llama.h")
+    target_compile_definitions(voice_assistant_page_size PRIVATE VA_CHECK_LLAMA_ABI=1)
+    target_include_directories(voice_assistant_page_size PRIVATE
+      "${LLAMA_CPP_DIR}/include"
+      "${LLAMA_CPP_DIR}/ggml/include"
+    )
+  endif()
+
   if(TARGET llama)
     target_link_options(llama PRIVATE ${VA_16KB_LINKER_FLAGS})
   endif()
@@ -38,13 +46,19 @@ endif()
 # zero forks). Pass -DWHISPER_CPP_DIR=/path/to/whisper.cpp when building
 # Android artifacts containing libwhisper.so.
 #
-# NOTE: If both LLAMA_CPP_DIR and WHISPER_CPP_DIR are supplied in the same
-# CMake configure, stock llama.cpp and whisper.cpp both bundle their own ggml
-# subdirectory and can collide on duplicate ggml targets. To ship both in one
-# APK, either build one runtime separately as a prebuilt 16 KB-aligned .so or
-# configure a unified/shared ggml build (e.g., matching ggml revision with
-# external/system ggml flags supported by your pinned upstream revisions).
+# When both LLAMA_CPP_DIR and WHISPER_CPP_DIR are configured simultaneously,
+# stock llama.cpp and whisper.cpp both bundle ggml; fail fast here so callers
+# do not accidentally link duplicate ggml targets. Use scripts/build_native_libs.sh
+# --platform android to build isolated 16 KB-aligned artifacts cleanly.
 if(DEFINED WHISPER_CPP_DIR AND EXISTS "${WHISPER_CPP_DIR}/CMakeLists.txt")
+  if(DEFINED LLAMA_CPP_DIR AND EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR
+      "Do not pass both LLAMA_CPP_DIR and WHISPER_CPP_DIR in one CMake configure "
+      "(duplicate ggml targets). Use ./scripts/build_native_libs.sh --platform android "
+      "to build prebuilt 16 KB-aligned libllama.so and libwhisper.so cleanly."
+    )
+  endif()
+
   set(BUILD_SHARED_LIBS ON CACHE BOOL "Build shared libraries" FORCE)
   set(WHISPER_BUILD_TESTS OFF CACHE BOOL "Disable whisper.cpp tests" FORCE)
   set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "Disable whisper.cpp examples" FORCE)
@@ -52,15 +66,15 @@ if(DEFINED WHISPER_CPP_DIR AND EXISTS "${WHISPER_CPP_DIR}/CMakeLists.txt")
   set(WHISPER_CURL OFF CACHE BOOL "Disable whisper.cpp curl dependency" FORCE)
   set(GGML_OPENMP OFF CACHE BOOL "Disable OpenMP on Android" FORCE)
 
-  if(DEFINED LLAMA_CPP_DIR AND EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
-    message(WARNING
-      "Both LLAMA_CPP_DIR and WHISPER_CPP_DIR are set. Upstream llama.cpp and "
-      "whisper.cpp bundle ggml; use a unified/external ggml build or separate "
-      "runtime builds to avoid duplicate ggml targets."
+  add_subdirectory("${WHISPER_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/whisper_cpp")
+
+  if(EXISTS "${WHISPER_CPP_DIR}/include/whisper.h")
+    target_compile_definitions(voice_assistant_page_size PRIVATE VA_CHECK_WHISPER_ABI=1)
+    target_include_directories(voice_assistant_page_size PRIVATE
+      "${WHISPER_CPP_DIR}/include"
+      "${WHISPER_CPP_DIR}/ggml/include"
     )
   endif()
-
-  add_subdirectory("${WHISPER_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/whisper_cpp")
 
   if(TARGET whisper)
     target_link_options(whisper PRIVATE ${VA_16KB_LINKER_FLAGS})

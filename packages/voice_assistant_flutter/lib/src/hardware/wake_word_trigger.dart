@@ -79,10 +79,12 @@ class WakeWordTrigger extends ChangeNotifier {
     required this.audioSource,
     this.processTrailingTranscriptImmediately = true,
     this.minTrailingWordsForImmediateDispatch = 2,
+    this.releaseMicOnPtt = true,
     this.preferredRouteOrder = AudioCaptureConfig.defaultRoutePriority,
     this.onRouteChanged,
     this.onWakeWordDetected,
     this.onError,
+    this.logger,
     Future<void> Function()? onHapticTrigger,
     this.enableHapticFeedback = true,
   })  : _onHapticTrigger = onHapticTrigger ?? HapticFeedback.selectionClick,
@@ -114,6 +116,14 @@ class WakeWordTrigger extends ChangeNotifier {
   /// follow-up audio capture.
   final int minTrailingWordsForImmediateDispatch;
 
+  /// When `true` (default), releases the wake-word microphone stream whenever
+  /// manual PTT begins and restarts it cleanly once the SDK returns to
+  /// `ready`, preventing dual-mic hardware contention on Android/iOS.
+  final bool releaseMicOnPtt;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
+
   /// Optional callback invoked each time a wake phrase is detected.
   final ValueChanged<WakeWordDetection>? onWakeWordDetected;
 
@@ -143,6 +153,7 @@ class WakeWordTrigger extends ChangeNotifier {
   AudioInputRoute _currentRoute = AudioInputRoute.builtInMic;
   bool _running = false;
   bool _manuallyPaused = false;
+  bool _micReleasedForPtt = false;
   bool _pumping = false;
   bool _disposed = false;
 
@@ -306,12 +317,47 @@ class WakeWordTrigger extends ChangeNotifier {
         engine.reset();
         _setState(WakeWordTriggerState.paused);
       }
+      if (releaseMicOnPtt &&
+          sdkState == VoiceSessionState.listening &&
+          !_micReleasedForPtt) {
+        _micReleasedForPtt = true;
+        final sub = _frameSub;
+        _frameSub = null;
+        unawaited(sub?.cancel());
+        unawaited(
+          audioSource
+              .stopFrameStream()
+              .catchError((Object _, StackTrace __) {}),
+        );
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.debug,
+          component: 'WakeWordTrigger',
+          message: 'Released wake-word mic stream for manual PTT',
+        );
+      }
       return;
     }
 
     if (sdkState == VoiceSessionState.ready &&
         _state == WakeWordTriggerState.paused) {
       engine.reset();
+      if (_micReleasedForPtt) {
+        _micReleasedForPtt = false;
+        final stream = audioSource.startFrameStream(
+          sampleRateHz: config.sampleRateHz,
+        );
+        _frameSub = stream.listen(
+          _enqueueFrame,
+          onError: _reportError,
+        );
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.debug,
+          component: 'WakeWordTrigger',
+          message: 'Reacquired wake-word mic stream after PTT',
+        );
+      }
       _setState(WakeWordTriggerState.listeningForWakeWord);
     }
   }

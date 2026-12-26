@@ -1,8 +1,17 @@
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
 #include <unistd.h>
+#endif
+
+#if defined(VA_CHECK_LLAMA_ABI) && __has_include("llama.h")
+#include "llama.h"
+#endif
+
+#if defined(VA_CHECK_WHISPER_ABI) && __has_include("whisper.h")
+#include "whisper.h"
 #endif
 
 #if defined(_WIN32)
@@ -39,6 +48,42 @@ VA_EXPORT bool va_is_16kb_page_compatible(void) {
     return false;
   }
   return page_size == 16384 || (16384 % page_size == 0);
+}
+
+/**
+ * Reports sizeof(struct llama_model_params) compiled into this build, or 0
+ * when llama.h was not present during compilation (used by ABI drift checks).
+ */
+VA_EXPORT size_t va_llama_model_params_size(void) {
+#if defined(VA_CHECK_LLAMA_ABI) && __has_include("llama.h")
+  return sizeof(struct llama_model_params);
+#else
+  return 0;
+#endif
+}
+
+/**
+ * Reports sizeof(struct llama_context_params) compiled into this build, or 0
+ * when llama.h was not present during compilation.
+ */
+VA_EXPORT size_t va_llama_context_params_size(void) {
+#if defined(VA_CHECK_LLAMA_ABI) && __has_include("llama.h")
+  return sizeof(struct llama_context_params);
+#else
+  return 0;
+#endif
+}
+
+/**
+ * Reports sizeof(struct whisper_full_params) compiled into this build, or 0
+ * when whisper.h was not present during compilation.
+ */
+VA_EXPORT size_t va_whisper_full_params_size(void) {
+#if defined(VA_CHECK_WHISPER_ABI) && __has_include("whisper.h")
+  return sizeof(struct whisper_full_params);
+#else
+  return 0;
+#endif
 }
 
 #ifdef __cplusplus

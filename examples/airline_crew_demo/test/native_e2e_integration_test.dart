@@ -100,6 +100,9 @@ void main() {
       // 2. Run the full 6-command spoken suite using NativeEngineBundle (single
       //    shared worker isolate) with telemetry capture around the real native
       //    engines and exact airline_crew_demo domain rules.
+      final logs = VoiceLogBuffer(
+        mirrorToStdout: Platform.environment['VOICE_ASSISTANT_TEST_LOGS'] == '1',
+      );
       final bundle = await NativeEngineBundle.create(
         llamaLibraryPath: config.llamaLibraryPath,
         whisperLibraryPath: config.sttLibraryPath,
@@ -110,6 +113,7 @@ void main() {
         ),
         llmInferenceTimeoutOverride: const Duration(seconds: 30),
         sttInferenceTimeoutOverride: const Duration(seconds: 30),
+        logger: logs.call,
       );
 
       final vad = _RecordingVadEngine(bundle.vadEngine!);
@@ -143,6 +147,7 @@ void main() {
         llmEngine: llm,
         actionValidator: AirlineActionValidator().call,
         validateModelFiles: true,
+        logger: logs.call,
       );
       addTearDown(() async {
         await sdk.dispose();
@@ -338,6 +343,9 @@ void main() {
         useGpu: true,
       );
 
+      final logs = VoiceLogBuffer(
+        mirrorToStdout: Platform.environment['VOICE_ASSISTANT_TEST_LOGS'] == '1',
+      );
       final bundle = await NativeEngineBundle.create(
         llamaLibraryPath: config.llamaLibraryPath,
         whisperLibraryPath: config.sttLibraryPath,
@@ -348,6 +356,7 @@ void main() {
         ),
         llmInferenceTimeoutOverride: const Duration(seconds: 30),
         sttInferenceTimeoutOverride: const Duration(seconds: 30),
+        logger: logs.call,
       );
       addTearDown(bundle.dispose);
 
@@ -652,7 +661,8 @@ class _RecordingLlmEngine implements LlmEngine {
 
 String _formatEvent(VoiceEvent event) => switch (event) {
       VoiceActionDraft() => 'Draft(tool=${event.tool}, '
-          'args=${jsonEncode(event.args)}, warnings=${event.warnings})',
+          'args=${jsonEncode(event.args)}, warnings=${event.warnings}, '
+          'timings=${event.stageTimings})',
       VoiceLowConfidence() => 'LowConfidence(tool=${event.tool}, '
           'field=${event.field}, '
           'partialArgs=${jsonEncode(event.partialArgs)}, '

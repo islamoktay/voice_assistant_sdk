@@ -333,7 +333,7 @@ void main() {
         <String, Object?>{
           'type': 'object',
           'properties': <String, Object?>{
-            'price': <String, Object?>{'type': 'number'},
+            'empty_val': <String, Object?>{'type': 'null'},
           },
         },
       ];
@@ -679,7 +679,7 @@ void main() {
         <String, Object?>{
           'type': 'array',
           'maxItems': 0,
-          'items': <String, Object?>{'type': 'number'},
+          'items': <String, Object?>{'type': 'null'},
         },
       ];
 

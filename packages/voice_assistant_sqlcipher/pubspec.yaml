@@ -1,0 +1,28 @@
+name: voice_assistant_sqlcipher
+description: Optional SQLCipher encrypted database adapter implementing EncryptedTelemetryDatabase for voice_assistant_flutter.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.6.0
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  voice_assistant_flutter: ^0.1.0
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.voiceassistant.sqlcipher
+        pluginClass: VoiceAssistantSqlCipherPlugin
+      ios:
+        pluginClass: VoiceAssistantSqlCipherPlugin

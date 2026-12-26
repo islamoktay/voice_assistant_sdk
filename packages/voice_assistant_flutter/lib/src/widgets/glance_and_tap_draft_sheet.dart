@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
+import 'voice_assistant_strings.dart';
+
 /// Optional builder allowing hosts to supply a custom editor widget for a
 /// specific draft argument key.
 ///
@@ -29,13 +31,14 @@ class GlanceAndTapDraftSheet extends StatefulWidget {
     required this.onConfirm,
     required this.onCancel,
     this.title,
-    this.confirmLabel = 'Confirm',
-    this.cancelLabel = 'Cancel',
-    this.warningTitle = 'Please review',
+    this.confirmLabel,
+    this.cancelLabel,
+    this.warningTitle,
     this.fieldLabels = const <String, String>{},
     this.warningFields = const <String>{},
     this.readOnlyFields = const <String>{},
     this.fieldBuilder,
+    this.strings = const VoiceAssistantStrings.english(),
     super.key,
   });
 
@@ -52,14 +55,17 @@ class GlanceAndTapDraftSheet extends StatefulWidget {
   /// Optional custom header title. Defaults to [VoiceActionDraft.tool].
   final String? title;
 
-  /// Label for the primary confirmation button.
-  final String confirmLabel;
+  /// Optional override label for the primary confirmation button.
+  final String? confirmLabel;
 
-  /// Label for the secondary cancel button.
-  final String cancelLabel;
+  /// Optional override label for the secondary cancel button.
+  final String? cancelLabel;
 
-  /// Heading displayed above [VoiceActionDraft.warnings] when non-empty.
-  final String warningTitle;
+  /// Optional override heading displayed above [VoiceActionDraft.warnings].
+  final String? warningTitle;
+
+  /// Localized copy and validation messages for this sheet.
+  final VoiceAssistantStrings strings;
 
   /// Optional map from argument key to human-readable field label.
   final Map<String, String> fieldLabels;
@@ -188,11 +194,17 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
 
     if (original is int) {
       if (int.tryParse(trimmed) == null) {
-        return 'Enter a valid whole number';
+        return widget.strings.invalidIntegerError;
       }
     } else if (original is double) {
       if (double.tryParse(trimmed) == null) {
-        return 'Enter a valid number';
+        return widget.strings.invalidNumberError;
+      }
+    } else if (original is List<Object?> || original is Map<String, Object?>) {
+      try {
+        jsonDecode(trimmed);
+      } on FormatException {
+        return widget.strings.invalidJsonError;
       }
     }
     return null;
@@ -321,7 +333,8 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
                     Semantics(
                       liveRegion: true,
                       container: true,
-                      label: '${widget.warningTitle}: '
+                      label:
+                          '${widget.warningTitle ?? widget.strings.warningTitle}: '
                           '${draft.warnings.join('. ')}',
                       child: Container(
                         padding: const EdgeInsets.all(12),
@@ -345,7 +358,8 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: <Widget>[
                                   Text(
-                                    widget.warningTitle,
+                                    widget.warningTitle ??
+                                        widget.strings.warningTitle,
                                     style: theme.textTheme.labelLarge?.copyWith(
                                       color: warningFg,
                                       fontWeight: FontWeight.w600,
@@ -375,7 +389,7 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
                           ? Padding(
                               padding: const EdgeInsets.symmetric(vertical: 12),
                               child: Text(
-                                'No editable parameters',
+                                widget.strings.noEditableParameters,
                                 style: theme.textTheme.bodyMedium?.copyWith(
                                   color: colorScheme.onSurfaceVariant,
                                 ),
@@ -405,26 +419,31 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
                     children: <Widget>[
                       Expanded(
                         child: Semantics(
-                          hint: 'Discard this draft action',
+                          hint: widget.strings.discardDraftHint,
                           child: OutlinedButton(
                             onPressed: widget.onCancel,
                             style: OutlinedButton.styleFrom(
                               minimumSize: const Size.fromHeight(48),
                             ),
-                            child: Text(widget.cancelLabel),
+                            child: Text(
+                              widget.cancelLabel ?? widget.strings.cancelLabel,
+                            ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Semantics(
-                          hint: 'Commit the reviewed action',
+                          hint: widget.strings.commitActionHint,
                           child: FilledButton(
                             onPressed: _handleConfirm,
                             style: FilledButton.styleFrom(
                               minimumSize: const Size.fromHeight(48),
                             ),
-                            child: Text(widget.confirmLabel),
+                            child: Text(
+                              widget.confirmLabel ??
+                                  widget.strings.confirmLabel,
+                            ),
                           ),
                         ),
                       ),
@@ -473,7 +492,7 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     if (original is bool) {
       final value = _boolValues[fieldKey] ?? original;
       return Semantics(
-        hint: isWarning ? 'Needs review' : null,
+        hint: isWarning ? widget.strings.needsReviewHint : null,
         child: Container(
           decoration: isWarning
               ? BoxDecoration(
@@ -512,7 +531,7 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
     );
 
     return Semantics(
-      hint: isWarning ? 'Needs review' : null,
+      hint: isWarning ? widget.strings.needsReviewHint : null,
       child: TextFormField(
         key: ValueKey<String>('draft_field_$fieldKey'),
         controller: controller,
@@ -527,10 +546,10 @@ class _GlanceAndTapDraftSheetState extends State<GlanceAndTapDraftSheet> {
               ? Icon(
                   Icons.warning_amber_rounded,
                   color: warningBorder,
-                  semanticLabel: 'Needs review',
+                  semanticLabel: widget.strings.needsReviewHint,
                 )
               : null,
-          helperText: isWarning ? 'Please double-check this value' : null,
+          helperText: isWarning ? widget.strings.doubleCheckValue : null,
           helperStyle: isWarning ? TextStyle(color: warningFg) : null,
           enabledBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(8),

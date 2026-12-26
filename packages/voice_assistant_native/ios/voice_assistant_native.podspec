@@ -20,6 +20,10 @@ precompiled binaries in git.
   # by scripts/build_native_libs.sh for zero-MDM self-contained builds, or
   # supplied via VOICE_ASSISTANT_LLAMA_CPP_DIR / VOICE_ASSISTANT_WHISPER_CPP_DIR.
   # Zero custom asset-loader forks are used; weights load from filesystem paths.
+  # NOTE: To prevent duplicate ggml_* symbol collisions when both llama and
+  # whisper are linked into a single iOS binary, build them as dynamic
+  # frameworks or isolate whisper's embedded ggml symbols via
+  # scripts/build_native_libs.sh --platform ios.
   vendored = []
 
   local_frameworks_dir = File.join(__dir__, 'Frameworks')

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../voice_assistant_controller.dart';
+import 'voice_assistant_strings.dart';
 
 /// Accessible press-and-hold push-to-talk button bound to a
 /// [VoiceAssistantController].
@@ -14,7 +15,8 @@ class PushToTalkButton extends StatefulWidget {
   const PushToTalkButton({
     required this.controller,
     this.size = 72,
-    this.semanticLabel = 'Hold to speak',
+    this.semanticLabel,
+    this.strings = const VoiceAssistantStrings.english(),
     super.key,
   });
 
@@ -24,8 +26,12 @@ class PushToTalkButton extends StatefulWidget {
   /// Circular button diameter in logical pixels.
   final double size;
 
-  /// Accessibility label announced by screen readers.
-  final String semanticLabel;
+  /// Optional accessibility label override (defaults to
+  /// [VoiceAssistantStrings.pttSemanticLabel]).
+  final String? semanticLabel;
+
+  /// Localized copy and accessibility hints for this widget.
+  final VoiceAssistantStrings strings;
 
   @override
   State<PushToTalkButton> createState() => _PushToTalkButtonState();
@@ -103,13 +109,13 @@ class _PushToTalkButtonState extends State<PushToTalkButton> {
 
         final String hint;
         if (listening) {
-          hint = 'Listening';
+          hint = widget.strings.pttHintListening;
         } else if (processing) {
-          hint = 'Processing';
+          hint = widget.strings.pttHintProcessing;
         } else if (controller.canStartPtt) {
-          hint = 'Press and hold to talk';
+          hint = widget.strings.pttHintReady;
         } else {
-          hint = 'Unavailable';
+          hint = widget.strings.pttHintUnavailable;
         }
 
         final Widget child;
@@ -133,7 +139,7 @@ class _PushToTalkButtonState extends State<PushToTalkButton> {
         return Semantics(
           button: true,
           enabled: enabled,
-          label: widget.semanticLabel,
+          label: widget.semanticLabel ?? widget.strings.pttSemanticLabel,
           hint: hint,
           child: Listener(
             behavior: HitTestBehavior.opaque,

@@ -9,3 +9,4 @@ workspace:
   - packages/voice_assistant_core
   - packages/voice_assistant_flutter
   - packages/voice_assistant_native
+  - packages/voice_assistant_sqlcipher

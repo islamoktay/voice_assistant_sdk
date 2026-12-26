@@ -663,7 +663,7 @@ class WhisperCppSileroVadDriver implements NativeVadDriver {
 /// Offline [VadEngine] wrapping Silero VAD inside a background
 /// [NativeWorkerIsolate], with an optional front-end [CabinNoiseSuppressor]
 /// toggle for A/B cabin noise testing.
-class SileroVadEngine implements VadEngine {
+class SileroVadEngine implements VadEngine, CancellableEngine {
   /// Creates a [SileroVadEngine].
   SileroVadEngine({
     this.libraryPath,
@@ -672,6 +672,7 @@ class SileroVadEngine implements VadEngine {
     NativeWorkerIsolate? worker,
     this.validateModelFiles = true,
     Duration? inferenceTimeoutOverride,
+    this.logger,
   })  : _driverFactory = driverFactory,
         _externalWorker = worker,
         _ownsWorker = worker == null,
@@ -686,6 +687,9 @@ class SileroVadEngine implements VadEngine {
   /// Whether [load] validates that the model file exists and is non-empty
   /// before dispatching to the worker isolate.
   final bool validateModelFiles;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
 
   final NativeVadDriverFactory _driverFactory;
   final NativeWorkerIsolate? _externalWorker;
@@ -726,6 +730,16 @@ class SileroVadEngine implements VadEngine {
     }
 
     _isLoaded = true;
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'SileroVadEngine',
+      message: 'Silero VAD model loaded',
+      fields: <String, Object?>{
+        'threshold': config.threshold,
+        'enableNoiseSuppression': config.enableNoiseSuppression,
+      },
+    );
   }
 
   @override
@@ -784,6 +798,9 @@ class SileroVadEngine implements VadEngine {
     (_worker ?? _externalWorker)?.requestAbort();
   }
 
+  @override
+  void cancelActiveOperation() => cancelActiveTrim();
+
   /// Releases loaded VAD model weights while keeping the engine reloadable.
   Future<void> unload() async {
     _isLoaded = false;
@@ -841,6 +858,7 @@ class SileroVadEngine implements VadEngine {
     final spawned = await NativeWorkerIsolate.spawn(
       vadDriverFactory: _driverFactory,
       vadLibraryPath: libraryPath,
+      logger: logger,
     );
     if (_isDisposed) {
       await spawned.dispose();

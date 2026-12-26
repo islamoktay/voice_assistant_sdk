@@ -167,9 +167,11 @@ class SchemaGbnfCompiler {
 
   static const Map<String, String> _primitiveDefinitions = <String, String>{
     _CompileSession.safeStrRule: r'[^"\\\x00-\x1F]+',
+    _CompileSession.safeCharRule: r'[^"\\\x00-\x1F]',
     _CompileSession.posIntRule: '[1-9][0-9]*',
     _CompileSession.nonNegIntRule: '"0" | [1-9][0-9]*',
     _CompileSession.intRule: '"-"? ("0" | [1-9][0-9]*)',
+    _CompileSession.numRule: '"-"? ("0" | [1-9][0-9]*) ("." [0-9]+)?',
     _CompileSession.boolRule: '"true" | "false"',
   };
 }
@@ -183,17 +185,21 @@ final class _GbnfRule {
 
 class _CompileSession {
   static const String safeStrRule = 'safe-str';
+  static const String safeCharRule = 'safe-char';
   static const String posIntRule = 'pos-int';
   static const String nonNegIntRule = 'non-neg-int';
   static const String intRule = 'int';
+  static const String numRule = 'num';
   static const String boolRule = 'bool';
 
   static const Set<String> _reservedNames = <String>{
     'root',
     safeStrRule,
+    safeCharRule,
     posIntRule,
     nonNegIntRule,
     intRule,
+    numRule,
     boolRule,
   };
 
@@ -217,6 +223,7 @@ class _CompileSession {
   };
 
   static const int _maxRepetitionBound = 32;
+  static const int _maxStringLengthBound = 64;
 
   final List<_GbnfRule> rules = <_GbnfRule>[];
   final Set<String> _allocatedNames = Set<String>.from(_reservedNames);
@@ -300,10 +307,11 @@ class _CompileSession {
           ),
         'string' => _compileStringBody(schema, path: path),
         'integer' => _compileIntegerBody(schema, path: path),
+        'number' => _compileNumberBody(schema, path: path),
         'boolean' => _usePrimitive(boolRule),
         _ => throw SchemaCompilationException(
             'Unsupported JSON Schema type "$type". Supported types: '
-            'object, array, string, integer, boolean.',
+            'object, array, string, integer, number, boolean.',
             path: path,
           ),
       };
@@ -627,6 +635,59 @@ class _CompileSession {
     }
 
     final quote = _gbnfLiteral('"');
+    final rawMinLength = schema['minLength'];
+    final rawMaxLength = schema['maxLength'];
+    var minLength = 0;
+    int? maxLength;
+
+    if (rawMinLength != null) {
+      if (rawMinLength is! int || rawMinLength < 0) {
+        throw SchemaCompilationException(
+          '"minLength" must be a non-negative integer, got "$rawMinLength".',
+          path: path,
+        );
+      }
+      minLength = rawMinLength;
+    }
+    if (rawMaxLength != null) {
+      if (rawMaxLength is! int || rawMaxLength < 0) {
+        throw SchemaCompilationException(
+          '"maxLength" must be a non-negative integer, got "$rawMaxLength".',
+          path: path,
+        );
+      }
+      if (rawMaxLength < minLength) {
+        throw SchemaCompilationException(
+          '"maxLength" ($rawMaxLength) must be >= "minLength" ($minLength).',
+          path: path,
+        );
+      }
+      maxLength = rawMaxLength;
+    }
+
+    if (maxLength != null && maxLength <= _maxStringLengthBound) {
+      if (maxLength == 0) {
+        return _gbnfLiteral('""');
+      }
+      final ch = _usePrimitive(safeCharRule);
+      final parts = <String>[
+        for (var i = 0; i < minLength; i++) ch,
+        for (var i = minLength; i < maxLength; i++) '$ch?',
+      ];
+      return '$quote ${parts.join(' ')} $quote';
+    }
+
+    if (minLength > 0 &&
+        maxLength == null &&
+        minLength <= _maxStringLengthBound) {
+      final ch = _usePrimitive(safeCharRule);
+      final parts = <String>[
+        for (var i = 0; i < minLength; i++) ch,
+        '$ch*',
+      ];
+      return '$quote ${parts.join(' ')} $quote';
+    }
+
     return '$quote ${_usePrimitive(safeStrRule)} $quote';
   }
 
@@ -635,22 +696,59 @@ class _CompileSession {
     required String path,
   }) {
     final rawMinimum = schema['minimum'];
-    if (rawMinimum == null) {
-      return _usePrimitive(intRule);
-    }
-    if (rawMinimum is! int) {
+    final rawMaximum = schema['maximum'];
+    if (rawMinimum != null && rawMinimum is! int) {
       throw SchemaCompilationException(
         '"minimum" must be an integer, got "$rawMinimum".',
         path: path,
       );
     }
-    if (rawMinimum == 1) {
+    if (rawMaximum != null && rawMaximum is! int) {
+      throw SchemaCompilationException(
+        '"maximum" must be an integer, got "$rawMaximum".',
+        path: path,
+      );
+    }
+    if (rawMinimum is int && rawMaximum is int && rawMaximum < rawMinimum) {
+      throw SchemaCompilationException(
+        '"maximum" ($rawMaximum) must be >= "minimum" ($rawMinimum).',
+        path: path,
+      );
+    }
+    if (rawMinimum is int && rawMinimum >= 1) {
       return _usePrimitive(posIntRule);
     }
     if (rawMinimum == 0) {
       return _usePrimitive(nonNegIntRule);
     }
     return _usePrimitive(intRule);
+  }
+
+  String _compileNumberBody(
+    Map<String, Object?> schema, {
+    required String path,
+  }) {
+    final rawMinimum = schema['minimum'];
+    final rawMaximum = schema['maximum'];
+    if (rawMinimum != null && (rawMinimum is! num || !rawMinimum.isFinite)) {
+      throw SchemaCompilationException(
+        '"minimum" must be a finite number, got "$rawMinimum".',
+        path: path,
+      );
+    }
+    if (rawMaximum != null && (rawMaximum is! num || !rawMaximum.isFinite)) {
+      throw SchemaCompilationException(
+        '"maximum" must be a finite number, got "$rawMaximum".',
+        path: path,
+      );
+    }
+    if (rawMinimum is num && rawMaximum is num && rawMaximum < rawMinimum) {
+      throw SchemaCompilationException(
+        '"maximum" ($rawMaximum) must be >= "minimum" ($rawMinimum).',
+        path: path,
+      );
+    }
+    return _usePrimitive(numRule);
   }
 
   Set<String> _parseRequired(
@@ -749,6 +847,7 @@ class _CompileSession {
     return switch (type) {
       'string' => _formatStringSip(schema),
       'integer' => _formatIntegerSip(schema),
+      'number' => _formatNumberSip(schema),
       'boolean' => 'bool',
       'array' => _formatArraySip(schema),
       'object' => _formatObjectSip(schema),
@@ -765,15 +864,46 @@ class _CompileSession {
     if (rawPattern is String) {
       return 'str(/$rawPattern/)';
     }
+    final minLength = schema['minLength'];
+    final maxLength = schema['maxLength'];
+    if (minLength is int || maxLength is int) {
+      final bounds = <String>[
+        if (minLength is int) 'min=$minLength',
+        if (maxLength is int) 'max=$maxLength',
+      ];
+      return 'str(${bounds.join(',')})';
+    }
     return 'str';
   }
 
   String _formatIntegerSip(Map<String, Object?> schema) {
     final minimum = schema['minimum'];
+    final maximum = schema['maximum'];
+    if (minimum is int && maximum is int) {
+      return 'int[$minimum..$maximum]';
+    }
     if (minimum is int) {
       return 'int>=$minimum';
     }
+    if (maximum is int) {
+      return 'int<=$maximum';
+    }
     return 'int';
+  }
+
+  String _formatNumberSip(Map<String, Object?> schema) {
+    final minimum = schema['minimum'];
+    final maximum = schema['maximum'];
+    if (minimum is num && maximum is num) {
+      return 'num[$minimum..$maximum]';
+    }
+    if (minimum is num) {
+      return 'num>=$minimum';
+    }
+    if (maximum is num) {
+      return 'num<=$maximum';
+    }
+    return 'num';
   }
 
   String _formatArraySip(Map<String, Object?> schema) {

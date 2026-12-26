@@ -148,13 +148,20 @@ check_package(
     forbid_state_mgmt=True,
     forbid_airline=True,
 )
+check_package(
+    root / "packages/voice_assistant_sqlcipher",
+    forbid_flutter_dep=False,
+    forbid_flutter_imports=False,
+    forbid_state_mgmt=True,
+    forbid_airline=True,
+)
 
 if errors:
     for err in errors:
         print(f"BOUNDARY ERROR: {err}", file=sys.stderr)
     sys.exit(1)
 
-print("OK: Package boundaries verified (core, flutter, native).")
+print("OK: Package boundaries verified (core, flutter, native, sqlcipher).")
 PY
 
 step "2/6 Resolving workspace dependencies (flutter pub get)"
@@ -170,6 +177,7 @@ step "5/6 Running Dart & Flutter package and example tests"
 (cd packages/voice_assistant_core && dart test)
 (cd packages/voice_assistant_flutter && flutter test)
 (cd packages/voice_assistant_native && flutter test)
+(cd packages/voice_assistant_sqlcipher && flutter test)
 (cd examples/airline_crew_demo && flutter pub get && dart analyze --fatal-infos && flutter test)
 
 step "6/6 Running Python benchmark & ML pipeline checks"

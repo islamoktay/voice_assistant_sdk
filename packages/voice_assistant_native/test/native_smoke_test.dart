@@ -24,8 +24,23 @@ void main() {
   test(
     'stock llama.cpp loads GBNF grammar and round-trips Turkish UTF-8',
     () async {
-      final engine = LlamaCppLlmEngine(libraryPath: libPath);
+      final logs = VoiceLogBuffer(
+        mirrorToStdout:
+            Platform.environment['VOICE_ASSISTANT_TEST_LOGS'] == '1',
+      );
+      final engine = LlamaCppLlmEngine(
+        libraryPath: libPath,
+        logger: logs.call,
+      );
       addTearDown(engine.dispose);
+
+      final diag = engine.inspectRuntime();
+      // ignore: avoid_print
+      print(
+        'SMOKE_DIAG(llm): pageSize=${diag.runtimePageSizeBytes} '
+        '16kbCompat=${diag.is16KbPageCompatible} '
+        'lib=${diag.resolvedLibraryPath}',
+      );
 
       final config = VoiceRuntimeConfig(
         cpuThreads: 4,
@@ -77,6 +92,12 @@ void main() {
           maxTokens: 64,
         ),
       );
+      // ignore: avoid_print
+      print(
+        'SMOKE_RESULT(llm): tokens=${result.tokensGenerated} '
+        'ms=${result.duration.inMilliseconds} '
+        'output=${result.text.trim()}',
+      );
 
       expect(result.tokensGenerated, greaterThan(0));
       expect(result.text.trim(), isNotEmpty);
@@ -86,6 +107,10 @@ void main() {
 
       await engine.unload();
       expect(engine.isLoaded, isFalse);
+      if (Platform.environment['VOICE_ASSISTANT_TEST_LOGS'] == '1') {
+        // ignore: avoid_print
+        print(logs.dump(header: 'llama_smoke_test'));
+      }
     },
     skip: shouldSkip
         ? 'Set VOICE_ASSISTANT_LLAMA_LIB and VOICE_ASSISTANT_TEST_GGUF to run '

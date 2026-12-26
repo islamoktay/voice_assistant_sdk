@@ -47,6 +47,69 @@ sealed class VoiceEvent {
   const VoiceEvent();
 }
 
+/// Per-stage latency measurements for an end-to-end voice pipeline pass.
+@immutable
+final class VoiceStageTimings {
+  /// Creates a [VoiceStageTimings] snapshot.
+  const VoiceStageTimings({
+    required this.total,
+    this.vad,
+    this.stt,
+    this.tier1,
+    this.llm,
+    this.entityResolution,
+    this.validation,
+  });
+
+  /// Time spent in VAD silence trimming, when executed.
+  final Duration? vad;
+
+  /// Time spent in offline STT transcription, when executed.
+  final Duration? stt;
+
+  /// Time spent in deterministic Tier-1 intent routing, when executed.
+  final Duration? tier1;
+
+  /// Time spent in Tier-2 LLM generation (including lazy load if triggered).
+  final Duration? llm;
+
+  /// Time spent resolving catalog entity fields, when executed.
+  final Duration? entityResolution;
+
+  /// Time spent running the host `ActionValidator`, when executed.
+  final Duration? validation;
+
+  /// End-to-end elapsed latency for the pipeline pass.
+  final Duration total;
+
+  /// Returns a compact map of populated stage durations in milliseconds.
+  Map<String, int> toMillisecondsMap() => <String, int>{
+        if (vad != null) 'vadMs': vad!.inMilliseconds,
+        if (stt != null) 'sttMs': stt!.inMilliseconds,
+        if (tier1 != null) 'tier1Ms': tier1!.inMilliseconds,
+        if (llm != null) 'llmMs': llm!.inMilliseconds,
+        if (entityResolution != null)
+          'entityMs': entityResolution!.inMilliseconds,
+        if (validation != null) 'validationMs': validation!.inMilliseconds,
+        'totalMs': total.inMilliseconds,
+      };
+
+  @override
+  String toString() {
+    final parts = <String>[
+      if (vad != null) 'vad=${vad!.inMilliseconds}ms',
+      if (stt != null) 'stt=${stt!.inMilliseconds}ms',
+      if (tier1 != null) 'tier1=${tier1!.inMilliseconds}ms',
+      if (llm != null) 'llm=${llm!.inMilliseconds}ms',
+      if (entityResolution != null)
+        'entity=${entityResolution!.inMilliseconds}ms',
+      if (validation != null) 'validation=${validation!.inMilliseconds}ms',
+      'total=${total.inMilliseconds}ms',
+    ];
+    return 'VoiceStageTimings(${parts.join(', ')})';
+  }
+}
+
 /// A validated draft action ready for Glance-and-Tap user confirmation.
 @immutable
 final class VoiceActionDraft extends VoiceEvent {
@@ -57,6 +120,7 @@ final class VoiceActionDraft extends VoiceEvent {
     required this.rawTranscript,
     required this.latency,
     this.warnings = const <String>[],
+    this.stageTimings,
   });
 
   /// Canonical tool name from [ActionRegistry].
@@ -74,6 +138,9 @@ final class VoiceActionDraft extends VoiceEvent {
   /// Optional non-fatal warnings emitted by the host validator (e.g., high
   /// quantity review flags).
   final List<String> warnings;
+
+  /// Optional per-stage latency breakdown for diagnostics and budget tracking.
+  final VoiceStageTimings? stageTimings;
 }
 
 /// Partial draft requiring user disambiguation via quick-pick chips.

@@ -10,9 +10,10 @@ Choose only the packages your host app needs:
 
 | Package | Required? | Purpose |
 | --- | --- | --- |
-| `voice_assistant_core` | Yes | Pure-Dart orchestrator (`VoiceAssistantSdk`), contracts (`ActionRegistry`, `ModelProvider`, `EntityResolver`, `PiiRedactor`, `AudioInputAdapter`, `TelemetryStore`), `SchemaGbnfCompiler`, `Tier1IntentRouter`, `TurkishSuffixStemmer`, `FuzzyCatalogEntityResolver`, `OtaModelUpdater`, `RollbackWatchdog`. |
-| `voice_assistant_flutter` | Recommended | `VoiceAssistantController`, `PushToTalkButton`, HITL widgets (`GlanceAndTapDraftSheet`, `LowConfidenceQuickPickChips`, `VoiceRejectedRetryBar`), `PlatformAudioInputAdapter`, `PttHardwareTrigger`, `SqlCipherTelemetryStore`. |
-| `voice_assistant_native` | Optional | Flutter FFI plugin wrapping stock `llama.cpp`, `whisper.cpp`, and Silero VAD via `NativeEngineBundle` on a shared background `Isolate`. Omit if you supply your own engine implementations. |
+| `voice_assistant_core` | Yes | Pure-Dart orchestrator (`VoiceAssistantSdk`), contracts (`ActionRegistry`, `ModelProvider`, `EntityResolver`, `PiiRedactor`, `AudioInputAdapter`, `TelemetryStore`), `VoiceLogger` / `VoiceLogBuffer`, `VoiceStageTimings`, `CancellableEngine`, `SchemaGbnfCompiler`, `Tier1IntentRouter`, `TurkishSuffixStemmer`, `FuzzyCatalogEntityResolver`, `OtaModelUpdater`, `LayeredModelProvider`, `RollbackWatchdog` + `FileRollbackStateStore`. |
+| `voice_assistant_flutter` | Recommended | Flutter plugin (`Android` Kotlin + `iOS` Swift): `VoiceAssistantController`, `PushToTalkButton`, localized HITL widgets (`VoiceAssistantStrings.english()` / `.turkish()`), `PlatformAudioInputAdapter` + `MethodChannelAudioInputBackend`, `PttHardwareTrigger`, `WakeWordTrigger` + `MethodChannelWakeWordAudioSource`, zero-OOM `AssetBundleModelProvider`, `SqlCipherTelemetryStore` + `PlatformTelemetryKeyProvider`. |
+| `voice_assistant_sqlcipher` | Optional | Opt-in Flutter plugin implementing `EncryptedTelemetryDatabase` via native SQLCipher (`PlatformSqlCipherDatabase`) so apps without telemetry avoid the SQLCipher binary size. |
+| `voice_assistant_native` | Optional | Flutter FFI plugin wrapping stock `llama.cpp`, `whisper.cpp`, and Silero VAD via `NativeEngineBundle` on a shared background `Isolate` with per-request cooperative abort flags and context-overflow guards. |
 
 ### `pubspec.yaml` Setup
 

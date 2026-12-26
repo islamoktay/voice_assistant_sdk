@@ -35,7 +35,7 @@ class NativeRuntimeDiagnostics {
 /// performance-core thread hints via [VoiceRuntimeConfig.cpuThreads], async
 /// `madvise(MADV_WILLNEED)` pre-warming, cooperative timeout/abort handling,
 /// and memory-releasing [unload] / [dispose] lifecycle methods.
-class LlamaCppLlmEngine implements LlmEngine {
+class LlamaCppLlmEngine implements LlmEngine, CancellableEngine {
   /// Creates a [LlamaCppLlmEngine].
   ///
   /// Supply [libraryPath] to override the default platform dynamic library
@@ -51,6 +51,7 @@ class LlamaCppLlmEngine implements LlmEngine {
     this.validateModelFiles = true,
     Duration? inferenceTimeoutOverride,
     PosixPageCacheHelper pageCacheHelper = const PosixPageCacheHelper(),
+    this.logger,
   })  : _driverFactory = driverFactory,
         _externalWorker = worker,
         _ownsWorker = worker == null,
@@ -63,6 +64,9 @@ class LlamaCppLlmEngine implements LlmEngine {
   /// Whether [load] validates that model/adapter files exist and are non-empty
   /// before spawning the worker isolate.
   final bool validateModelFiles;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
 
   final NativeDriverFactory _driverFactory;
   final NativeWorkerIsolate? _externalWorker;
@@ -116,6 +120,18 @@ class LlamaCppLlmEngine implements LlmEngine {
 
     _config = config;
     _isLoaded = true;
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'LlamaCppLlmEngine',
+      message: 'LLM model loaded',
+      fields: <String, Object?>{
+        'cpuThreads': config.cpuThreads,
+        'maxContextTokens': config.maxContextTokens,
+        'useGpu': config.useGpu,
+        'hasLora': paths.loraAdapterPath != null,
+      },
+    );
   }
 
   @override
@@ -193,6 +209,9 @@ class LlamaCppLlmEngine implements LlmEngine {
   }
 
   @override
+  void cancelActiveOperation() => cancelActiveGeneration();
+
+  @override
   Future<void> unload() async {
     _isLoaded = false;
     final worker = _worker ?? _externalWorker;
@@ -241,6 +260,7 @@ class LlamaCppLlmEngine implements LlmEngine {
     final spawned = await NativeWorkerIsolate.spawn(
       driverFactory: _driverFactory,
       libraryPath: libraryPath,
+      logger: logger,
     );
     if (_isDisposed) {
       await spawned.dispose();

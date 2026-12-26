@@ -17,3 +17,12 @@ dev_dependencies:
   flutter_lints: ^5.0.0
   flutter_test:
     sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.voiceassistant.flutter
+        pluginClass: VoiceAssistantFlutterPlugin
+      ios:
+        pluginClass: VoiceAssistantFlutterPlugin

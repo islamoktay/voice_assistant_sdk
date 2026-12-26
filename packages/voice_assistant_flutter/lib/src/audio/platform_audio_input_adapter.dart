@@ -319,6 +319,7 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
     this.onTapDiscarded,
     this.onAutoStop,
     this.onInterruption,
+    this.logger,
     HapticAutoStopCallback? onHapticAutoStop,
     DateTime Function()? clock,
   })  : _onHapticAutoStop = onHapticAutoStop ?? HapticFeedback.mediumImpact,
@@ -354,6 +355,9 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
 
   /// Optional listener notified when OS audio-focus interrupts capture.
   final AudioInterruptionCallback? onInterruption;
+
+  /// Optional structured diagnostic logger.
+  final VoiceLogger? logger;
 
   final HapticAutoStopCallback _onHapticAutoStop;
   final DateTime Function() _clock;
@@ -619,6 +623,16 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
       return;
     }
 
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.warning,
+      component: 'PlatformAudioInputAdapter',
+      message: 'Audio capture interrupted by OS',
+      fields: <String, Object?>{
+        'reason': event.reason.name,
+        if (event.message != null) 'detail': event.message,
+      },
+    );
     onInterruption?.call(event);
     final message =
         event.message ?? 'Capture interrupted (${event.reason.name}).';
@@ -696,6 +710,16 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
     }
     final previous = _currentRoute;
     _currentRoute = next;
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.info,
+      component: 'PlatformAudioInputAdapter',
+      message: 'Audio input route changed',
+      fields: <String, Object?>{
+        'previous': previous.name,
+        'next': next.name,
+      },
+    );
     onRouteChanged?.call(previous, next);
   }
 

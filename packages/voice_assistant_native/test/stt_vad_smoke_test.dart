@@ -33,7 +33,14 @@ void main() {
   test(
     'stock whisper.cpp loads model and transcribes silence safely',
     () async {
-      final engine = SttNativeEngine(libraryPath: whisperLib);
+      final logs = VoiceLogBuffer(
+        mirrorToStdout:
+            Platform.environment['VOICE_ASSISTANT_TEST_LOGS'] == '1',
+      );
+      final engine = SttNativeEngine(
+        libraryPath: whisperLib,
+        logger: logs.call,
+      );
       addTearDown(engine.dispose);
 
       await engine.load(
@@ -48,6 +55,12 @@ void main() {
       // 1 second of 16 kHz mono silence verifies full C FFI round-trip.
       final silence = Int16List(whisperExpectedSampleRateHz);
       final result = await engine.transcribe(silence, forcedLanguage: 'tr');
+      // ignore: avoid_print
+      print(
+        'SMOKE_RESULT(stt): lang=${result.language} '
+        'ms=${result.duration.inMilliseconds} '
+        'chars=${result.text.length}',
+      );
       expect(result.duration, greaterThan(Duration.zero));
     },
     skip: skipStt
@@ -59,9 +72,14 @@ void main() {
   test(
     'stock whisper.cpp Silero VAD loads model and returns empty on silence',
     () async {
+      final logs = VoiceLogBuffer(
+        mirrorToStdout:
+            Platform.environment['VOICE_ASSISTANT_TEST_LOGS'] == '1',
+      );
       final engine = SileroVadEngine(
         libraryPath: whisperLib,
         config: SileroVadConfig(enableNoiseSuppression: true),
+        logger: logs.call,
       );
       addTearDown(engine.dispose);
 
@@ -69,7 +87,14 @@ void main() {
       expect(engine.isLoaded, isTrue);
 
       final silence = Int16List(whisperExpectedSampleRateHz);
+      final sw = Stopwatch()..start();
       final trimmed = await engine.trimSilence(silence);
+      sw.stop();
+      // ignore: avoid_print
+      print(
+        'SMOKE_RESULT(vad): inputSamples=${silence.length} '
+        'outputSamples=${trimmed.length} ms=${sw.elapsedMilliseconds}',
+      );
       expect(trimmed, isEmpty);
     },
     skip: skipVad

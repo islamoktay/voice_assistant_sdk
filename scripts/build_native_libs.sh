@@ -4,6 +4,12 @@ set -euo pipefail
 # Builds unmodified stock llama.cpp and whisper.cpp native libraries outside
 # git and places them into voice_assistant_native's gitignored prebuilt drop
 # folders so Flutter embeds them automatically with zero MDM dependency.
+#
+# Key safety guarantees:
+# - Pinned upstream git refs by default (override via --llama-ref/--whisper-ref).
+# - Avoids overwriting llama.cpp's libggml*.so with whisper.cpp's libggml*.so
+#   by building whisper.cpp with static hidden-symbol ggml into libwhisper.so.
+# - Automatically verifies Android 15+ 16 KB ELF LOAD alignment via llvm-readelf.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -13,6 +19,9 @@ WORK_DIR="${HOME}/.cache/voice_assistant_sdk_native_build"
 ANDROID_NDK="${ANDROID_NDK_HOME:-}"
 LLAMA_DIR=""
 WHISPER_DIR=""
+# Pinned reproducible defaults matching the stock C ABI mirrored in Dart FFI.
+LLAMA_REF="${VOICE_ASSISTANT_LLAMA_REF:-b5356}"
+WHISPER_REF="${VOICE_ASSISTANT_WHISPER_REF:-v1.7.6}"
 
 usage() {
   cat <<'EOF'
@@ -25,6 +34,8 @@ Options:
   --android-ndk <path>            Android NDK r28+ path (default: $ANDROID_NDK_HOME)
   --llama-dir <path>              Existing stock llama.cpp checkout
   --whisper-dir <path>            Existing stock whisper.cpp checkout
+  --llama-ref <ref>               Pinned llama.cpp tag/commit (default: b5356)
+  --whisper-ref <ref>             Pinned whisper.cpp tag/commit (default: v1.7.6)
   -h, --help                      Show this help message
 EOF
 }
@@ -51,6 +62,14 @@ while [[ $# -gt 0 ]]; do
       WHISPER_DIR="${2:-}"
       shift 2
       ;;
+    --llama-ref)
+      LLAMA_REF="${2:-}"
+      shift 2
+      ;;
+    --whisper-ref)
+      WHISPER_REF="${2:-}"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -73,6 +92,7 @@ ensure_repo() {
   local name="$1"
   local url="$2"
   local provided="$3"
+  local ref="$4"
   if [[ -n "${provided}" ]]; then
     if [[ ! -d "${provided}" ]]; then
       echo "ERROR: ${name} directory does not exist: ${provided}" >&2
@@ -84,7 +104,11 @@ ensure_repo() {
   local target="${WORK_DIR}/${name}"
   if [[ ! -d "${target}/.git" ]]; then
     mkdir -p "${WORK_DIR}"
-    git clone --depth 1 "${url}" "${target}" >/dev/null
+    git clone --depth 1 --branch "${ref}" "${url}" "${target}" >/dev/null 2>&1 \
+      || {
+        git clone "${url}" "${target}" >/dev/null
+        (cd "${target}" && git checkout --detach "${ref}" >/dev/null)
+      }
   fi
   echo "${target}"
 }
@@ -104,6 +128,35 @@ macOS stock native libraries ready:
 EOF
 }
 
+verify_android_16kb_alignment() {
+  local so_dir="$1"
+  local readelf_bin=""
+  for candidate in "${ANDROID_NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
+    if [[ -x "${candidate}" ]]; then
+      readelf_bin="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${readelf_bin}" ]]; then
+    echo "WARN: llvm-readelf not found in NDK; skipping automatic 16 KB check."
+    return 0
+  fi
+
+  local failed=0
+  for so in "${so_dir}"/*.so; do
+    [[ -f "${so}" ]] || continue
+    if "${readelf_bin}" -l "${so}" | awk '/LOAD/ { if ($NF != "0x4000" && $NF != "0x10000") bad=1 } END { exit bad }'; then
+      echo "OK (16 KB aligned): $(basename "${so}")"
+    else
+      echo "ERROR: $(basename "${so}") is NOT 16 KB aligned!" >&2
+      failed=1
+    fi
+  done
+  if [[ "${failed}" -ne 0 ]]; then
+    exit 1
+  fi
+}
+
 build_android() {
   if [[ -z "${ANDROID_NDK}" || ! -d "${ANDROID_NDK}" ]]; then
     echo "ERROR: Set ANDROID_NDK_HOME or pass --android-ndk <NDK r28+ path>." >&2
@@ -115,13 +168,14 @@ build_android() {
   fi
 
   local llama_src whisper_src
-  llama_src="$(ensure_repo "llama.cpp" "https://github.com/ggml-org/llama.cpp.git" "${LLAMA_DIR}")"
-  whisper_src="$(ensure_repo "whisper.cpp" "https://github.com/ggml-org/whisper.cpp.git" "${WHISPER_DIR}")"
+  llama_src="$(ensure_repo "llama.cpp" "https://github.com/ggml-org/llama.cpp.git" "${LLAMA_DIR}" "${LLAMA_REF}")"
+  whisper_src="$(ensure_repo "whisper.cpp" "https://github.com/ggml-org/whisper.cpp.git" "${WHISPER_DIR}" "${WHISPER_REF}")"
 
   local jni_out="${REPO_ROOT}/packages/voice_assistant_native/android/src/main/jniLibs/arm64-v8a"
   local llama_build="${WORK_DIR}/build-android-llama"
   local whisper_build="${WORK_DIR}/build-android-whisper"
   mkdir -p "${jni_out}" "${llama_build}" "${whisper_build}"
+  rm -f "${jni_out}"/*.so
 
   local common_flags=(
     "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK}/build/cmake/android.toolchain.cmake"
@@ -129,13 +183,14 @@ build_android() {
     "-DANDROID_PLATFORM=android-26"
     "-DANDROID_STL=c++_shared"
     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
-    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384"
     "-DCMAKE_BUILD_TYPE=Release"
-    "-DBUILD_SHARED_LIBS=ON"
     "-DGGML_OPENMP=OFF"
   )
 
+  # 1. Build llama.cpp with shared libllama.so + shared libggml*.so.
   cmake -S "${llama_src}" -B "${llama_build}" "${common_flags[@]}" \
+    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384" \
+    -DBUILD_SHARED_LIBS=ON \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_SERVER=OFF \
@@ -143,23 +198,41 @@ build_android() {
     -DLLAMA_CURL=OFF
   cmake --build "${llama_build}" --config Release -j
 
+  # Copy llama.cpp's shared libraries first (explicitly preserving ggml*).
+  find "${llama_build}" -maxdepth 4 -type f \( -name 'libllama.so' -o -name 'libggml*.so' \) \
+    -exec cp -f {} "${jni_out}/" \;
+
+  # 2. Build whisper.cpp isolating its ggml statically with hidden symbols so
+  #    it NEVER overwrites or collides with llama.cpp's libggml*.so.
   cmake -S "${whisper_src}" -B "${whisper_build}" "${common_flags[@]}" \
+    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL" \
+    "-DCMAKE_C_FLAGS=-fvisibility=hidden" \
+    "-DCMAKE_CXX_FLAGS=-fvisibility=hidden" \
+    -DBUILD_SHARED_LIBS=ON \
+    -DGGML_SHARED=OFF \
+    -DGGML_STATIC=ON \
     -DWHISPER_BUILD_TESTS=OFF \
     -DWHISPER_BUILD_EXAMPLES=OFF \
     -DWHISPER_BUILD_SERVER=OFF
   cmake --build "${whisper_build}" --config Release -j
 
-  find "${llama_build}" "${whisper_build}" -maxdepth 4 -type f -name '*.so' \
-    -exec cp -f {} "${jni_out}/" \;
+  # Copy ONLY libwhisper.so (never overwrite libggml*.so from llama.cpp).
+  local whisper_so
+  whisper_so="$(find "${whisper_build}" -maxdepth 4 -type f -name 'libwhisper.so' | head -n 1 || true)"
+  if [[ -z "${whisper_so}" ]]; then
+    echo "ERROR: libwhisper.so was not produced under ${whisper_build}." >&2
+    exit 1
+  fi
+  cp -f "${whisper_so}" "${jni_out}/libwhisper.so"
+
+  verify_android_16kb_alignment "${jni_out}"
 
   cat <<EOF
 
-Copied Android arm64-v8a libraries into (gitignored):
+Copied isolated Android arm64-v8a libraries into (gitignored):
   ${jni_out}
-
-Verify 16 KB ELF alignment with NDK readelf:
-  "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/bin/llvm-readelf" -l "${jni_out}/libllama.so" | grep LOAD
-  "${ANDROID_NDK}/toolchains/llvm/prebuilt/*/bin/llvm-readelf" -l "${jni_out}/libwhisper.so" | grep LOAD
+  llama.cpp ref:   ${LLAMA_REF}
+  whisper.cpp ref: ${WHISPER_REF}
 EOF
 }
 
@@ -170,12 +243,13 @@ build_ios() {
   fi
 
   local llama_src whisper_src
-  llama_src="$(ensure_repo "llama.cpp" "https://github.com/ggml-org/llama.cpp.git" "${LLAMA_DIR}")"
-  whisper_src="$(ensure_repo "whisper.cpp" "https://github.com/ggml-org/whisper.cpp.git" "${WHISPER_DIR}")"
+  llama_src="$(ensure_repo "llama.cpp" "https://github.com/ggml-org/llama.cpp.git" "${LLAMA_DIR}" "${LLAMA_REF}")"
+  whisper_src="$(ensure_repo "whisper.cpp" "https://github.com/ggml-org/whisper.cpp.git" "${WHISPER_DIR}" "${WHISPER_REF}")"
 
   local fw_out="${REPO_ROOT}/packages/voice_assistant_native/ios/Frameworks"
   mkdir -p "${fw_out}"
 
+  # Build stock xcframeworks from pinned refs.
   (cd "${llama_src}" && ./build-xcframework.sh)
   (cd "${whisper_src}" && ./build-xcframework.sh)
 
@@ -192,6 +266,12 @@ build_ios() {
 
 Copied iOS xcframeworks into (gitignored):
   ${fw_out}
+  llama.cpp ref:   ${LLAMA_REF}
+  whisper.cpp ref: ${WHISPER_REF}
+
+Note: If Xcode reports duplicate _ggml_* symbols when linking both static
+xcframeworks, link llama.xcframework and whisper.xcframework as separate
+dynamic frameworks in your host app target.
 Run 'pod install' in your host app's ios/ directory — voice_assistant_native.podspec
 auto-discovers frameworks placed in ios/Frameworks/.
 EOF

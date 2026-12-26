@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
+import 'voice_assistant_strings.dart';
+
 /// Compact feedback bar displayed when an utterance is rejected or aborted.
 ///
 /// Shows the raw transcript (or a fallback message when empty), a one-tap
@@ -13,9 +15,10 @@ class VoiceRejectedRetryBar extends StatelessWidget {
     required this.onQuickEdit,
     this.reason,
     this.message,
-    this.retryLabel = 'Retry',
-    this.quickEditLabel = 'Quick Edit',
-    this.emptyTranscriptPlaceholder = 'No speech recognized',
+    this.retryLabel,
+    this.quickEditLabel,
+    this.emptyTranscriptPlaceholder,
+    this.strings = const VoiceAssistantStrings.english(),
     super.key,
   });
 
@@ -24,9 +27,10 @@ class VoiceRejectedRetryBar extends StatelessWidget {
     required VoiceRejected event,
     required VoidCallback onRetry,
     required VoidCallback onQuickEdit,
-    String retryLabel = 'Retry',
-    String quickEditLabel = 'Quick Edit',
-    String emptyTranscriptPlaceholder = 'No speech recognized',
+    String? retryLabel,
+    String? quickEditLabel,
+    String? emptyTranscriptPlaceholder,
+    VoiceAssistantStrings strings = const VoiceAssistantStrings.english(),
     Key? key,
   }) {
     return VoiceRejectedRetryBar(
@@ -39,6 +43,7 @@ class VoiceRejectedRetryBar extends StatelessWidget {
       retryLabel: retryLabel,
       quickEditLabel: quickEditLabel,
       emptyTranscriptPlaceholder: emptyTranscriptPlaceholder,
+      strings: strings,
     );
   }
 
@@ -57,27 +62,23 @@ class VoiceRejectedRetryBar extends StatelessWidget {
   /// Callback invoked when the user chooses the quick-edit fallback.
   final VoidCallback onQuickEdit;
 
-  /// Label for the retry action button.
-  final String retryLabel;
+  /// Optional override label for the retry action button.
+  final String? retryLabel;
 
-  /// Label for the quick-edit fallback button.
-  final String quickEditLabel;
+  /// Optional override label for the quick-edit fallback button.
+  final String? quickEditLabel;
 
-  /// Text shown when [rawTranscript] is empty or whitespace-only.
-  final String emptyTranscriptPlaceholder;
+  /// Optional override text shown when [rawTranscript] is empty.
+  final String? emptyTranscriptPlaceholder;
+
+  /// Localized copy and accessibility hints for this bar.
+  final VoiceAssistantStrings strings;
 
   String _headingText() {
     if (message != null && message!.trim().isNotEmpty) {
       return message!.trim();
     }
-    return switch (reason) {
-      VoiceRejectionReason.outOfDomain => 'Command not available on this view',
-      VoiceRejectionReason.ambiguous => 'Command was ambiguous',
-      VoiceRejectionReason.unrecognized => 'Could not understand speech',
-      VoiceRejectionReason.audioInterrupted => 'Recording was interrupted',
-      VoiceRejectionReason.utteranceTooShort => 'Recording was too short',
-      null => 'Voice command not recognized',
-    };
+    return strings.rejectionHeading(reason);
   }
 
   @override
@@ -85,8 +86,9 @@ class VoiceRejectedRetryBar extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final hasTranscript = rawTranscript.trim().isNotEmpty;
-    final displayTranscript =
-        hasTranscript ? '"$rawTranscript"' : emptyTranscriptPlaceholder;
+    final displayTranscript = hasTranscript
+        ? '"$rawTranscript"'
+        : (emptyTranscriptPlaceholder ?? strings.emptyTranscriptPlaceholder);
     final heading = _headingText();
 
     return Semantics(
@@ -148,11 +150,11 @@ class VoiceRejectedRetryBar extends StatelessWidget {
                 alignment: WrapAlignment.end,
                 children: <Widget>[
                   Semantics(
-                    hint: 'Edit this command manually',
+                    hint: strings.quickEditHint,
                     child: OutlinedButton.icon(
                       onPressed: onQuickEdit,
                       icon: const Icon(Icons.edit_outlined, size: 18),
-                      label: Text(quickEditLabel),
+                      label: Text(quickEditLabel ?? strings.quickEditLabel),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: colorScheme.onErrorContainer,
                         side: BorderSide(color: colorScheme.onErrorContainer),
@@ -161,11 +163,11 @@ class VoiceRejectedRetryBar extends StatelessWidget {
                     ),
                   ),
                   Semantics(
-                    hint: 'Record voice command again',
+                    hint: strings.retryHint,
                     child: FilledButton.icon(
                       onPressed: onRetry,
                       icon: const Icon(Icons.refresh, size: 18),
-                      label: Text(retryLabel),
+                      label: Text(retryLabel ?? strings.retryLabel),
                       style: FilledButton.styleFrom(
                         backgroundColor: colorScheme.onErrorContainer,
                         foregroundColor: colorScheme.errorContainer,

@@ -25,6 +25,9 @@ enum NativeEngineErrorCode {
   /// Native inference context creation failed.
   contextInitFailed,
 
+  /// Prompt token count exceeded the configured `maxContextTokens` KV cap.
+  contextOverflow,
+
   /// The provided GBNF grammar could not be parsed by `llama.cpp`.
   grammarInvalid,
 
@@ -311,12 +314,14 @@ final class GenerateLlmRequest extends WorkerRequest {
     required this.grammarGbnf,
     required this.maxTokens,
     required this.temperature,
+    this.abortFlagAddress = 0,
   });
 
   final String prompt;
   final String? grammarGbnf;
   final int maxTokens;
   final double temperature;
+  final int abortFlagAddress;
 }
 
 final class ValidateGrammarRequest extends WorkerRequest {
@@ -367,11 +372,13 @@ final class TranscribeSttRequest extends WorkerRequest {
     required this.pcm,
     required this.sampleRateHz,
     required this.forcedLanguage,
+    this.abortFlagAddress = 0,
   });
 
   final Int16List pcm;
   final int sampleRateHz;
   final String? forcedLanguage;
+  final int abortFlagAddress;
 }
 
 final class UnloadSttRequest extends WorkerRequest {
@@ -395,11 +402,13 @@ final class TrimSilenceVadRequest extends WorkerRequest {
     required this.pcm,
     required this.sampleRateHz,
     required this.enableNoiseSuppression,
+    this.abortFlagAddress = 0,
   });
 
   final Int16List pcm;
   final int sampleRateHz;
   final bool enableNoiseSuppression;
+  final int abortFlagAddress;
 }
 
 final class UnloadVadRequest extends WorkerRequest {
@@ -532,11 +541,13 @@ class NativeWorkerIsolate {
     required ReceivePort errorPort,
     required Pointer<Int32> abortFlag,
     required Completer<SendPort> readyCompleter,
+    required VoiceLogger? logger,
   })  : _receivePort = receivePort,
         _exitPort = exitPort,
         _errorPort = errorPort,
         _abortFlag = abortFlag,
-        _readyCompleter = readyCompleter {
+        _readyCompleter = readyCompleter,
+        _logger = logger {
     _receiveSub = _receivePort.listen(_onWorkerMessage);
     _exitSub = _exitPort.listen((_) => _onWorkerExited());
     _errorSub = _errorPort.listen(_onWorkerUncaughtError);
@@ -555,6 +566,7 @@ class NativeWorkerIsolate {
     String? libraryPath,
     String? sttLibraryPath,
     String? vadLibraryPath,
+    VoiceLogger? logger,
   }) async {
     final receivePort = ReceivePort('voice_assistant_native_responses');
     final exitPort = ReceivePort('voice_assistant_native_exit');
@@ -569,6 +581,7 @@ class NativeWorkerIsolate {
       errorPort: errorPort,
       abortFlag: abortFlag,
       readyCompleter: readyCompleter,
+      logger: logger,
     );
 
     final Isolate isolate;
@@ -619,6 +632,7 @@ class NativeWorkerIsolate {
   final ReceivePort _errorPort;
   final Pointer<Int32> _abortFlag;
   final Completer<SendPort> _readyCompleter;
+  final VoiceLogger? _logger;
 
   late final StreamSubscription<Object?> _receiveSub;
   late final StreamSubscription<Object?> _exitSub;
@@ -626,6 +640,7 @@ class NativeWorkerIsolate {
 
   final Map<int, Completer<WorkerResponse>> _pending =
       <int, Completer<WorkerResponse>>{};
+  final Map<int, Pointer<Int32>> _requestAbortFlags = <int, Pointer<Int32>>{};
   final Completer<void> _exitedCompleter = Completer<void>();
 
   int _nextRequestId = 1;
@@ -639,6 +654,16 @@ class NativeWorkerIsolate {
   /// Raw address of the shared cooperative abort flag.
   @visibleForTesting
   int get abortFlagAddress => _abortFlag.address;
+
+  /// Returns the dedicated abort flag address for an active request, or `null`
+  /// if that request has already completed and freed its slot.
+  @visibleForTesting
+  int? abortFlagAddressForRequest(int requestId) =>
+      _requestAbortFlags[requestId]?.address;
+
+  /// Number of per-request abort flags currently awaiting worker replies.
+  @visibleForTesting
+  int get activeAbortFlagCount => _requestAbortFlags.length;
 
   /// Requests LLM model loading inside the worker isolate.
   Future<void> load(ModelBundlePaths paths, VoiceRuntimeConfig config) async {
@@ -676,8 +701,8 @@ class NativeWorkerIsolate {
     Duration? timeout,
   }) async {
     _ensureAlive();
-    _resetAbortFlag();
     final requestId = _allocateId();
+    final reqAbortFlag = _allocateRequestAbortFlag(requestId);
     final response = await _awaitWithTimeout(
       requestId: requestId,
       future: _sendWithId(
@@ -688,6 +713,7 @@ class NativeWorkerIsolate {
           grammarGbnf: request.grammarGbnf,
           maxTokens: request.maxTokens,
           temperature: request.temperature,
+          abortFlagAddress: reqAbortFlag.address,
         ),
       ),
       timeout: timeout,
@@ -750,8 +776,8 @@ class NativeWorkerIsolate {
     Duration? timeout,
   }) async {
     _ensureAlive();
-    _resetAbortFlag();
     final requestId = _allocateId();
+    final reqAbortFlag = _allocateRequestAbortFlag(requestId);
     final response = await _awaitWithTimeout(
       requestId: requestId,
       future: _sendWithId(
@@ -761,6 +787,7 @@ class NativeWorkerIsolate {
           pcm: pcm,
           sampleRateHz: sampleRateHz,
           forcedLanguage: forcedLanguage,
+          abortFlagAddress: reqAbortFlag.address,
         ),
       ),
       timeout: timeout,
@@ -815,8 +842,8 @@ class NativeWorkerIsolate {
     Duration? timeout,
   }) async {
     _ensureAlive();
-    _resetAbortFlag();
     final requestId = _allocateId();
+    final reqAbortFlag = _allocateRequestAbortFlag(requestId);
     final response = await _awaitWithTimeout(
       requestId: requestId,
       future: _sendWithId(
@@ -826,6 +853,7 @@ class NativeWorkerIsolate {
           pcm: pcm,
           sampleRateHz: sampleRateHz,
           enableNoiseSuppression: enableNoiseSuppression,
+          abortFlagAddress: reqAbortFlag.address,
         ),
       ),
       timeout: timeout,
@@ -854,14 +882,24 @@ class NativeWorkerIsolate {
     await _send(UnloadVadRequest(id: _allocateId()));
   }
 
-  /// Signals cooperative cancellation to any active native inference call.
+  /// Signals cooperative cancellation to all currently active native inference
+  /// calls using isolated per-request abort flags.
   ///
   /// Safe to call even while the worker isolate is blocked inside C code.
-  void requestAbort() {
-    if (_abortFlagFreed) {
+  void requestAbort({int? requestId}) {
+    if (requestId != null) {
+      final flag = _requestAbortFlags[requestId];
+      if (flag != null) {
+        flag.value = 1;
+      }
       return;
     }
-    _abortFlag.value = 1;
+    if (!_abortFlagFreed) {
+      _abortFlag.value = 1;
+    }
+    for (final flag in _requestAbortFlags.values) {
+      flag.value = 1;
+    }
     if (!_workerExited && !_isDisposed) {
       _sendPort?.send(CancelLlmRequest(id: _allocateId()));
     }
@@ -936,9 +974,22 @@ class NativeWorkerIsolate {
     return future.timeout(
       timeout,
       onTimeout: () {
-        requestAbort();
+        // Set only this request's abort flag so any follow-up request starts
+        // with its own clean flag and cannot clear this unwind signal.
+        requestAbort(requestId: requestId);
+        emitVoiceLog(
+          _logger,
+          level: VoiceLogLevel.warning,
+          component: 'NativeWorkerIsolate',
+          message: 'Native operation timed out; abort flag raised',
+          fields: <String, Object?>{
+            'requestId': requestId,
+            'operation': operationLabel,
+            'timeoutMs': timeout.inMilliseconds,
+          },
+        );
         // Do not await the cancelled response before surfacing the timeout;
-        // drop the late reply when it arrives.
+        // drop the late reply (and free its abort flag) when it arrives.
         _pending.remove(requestId);
         throw NativeEngineException(
           code: NativeEngineErrorCode.timeout,
@@ -950,6 +1001,20 @@ class NativeWorkerIsolate {
   }
 
   int _allocateId() => _nextRequestId++;
+
+  Pointer<Int32> _allocateRequestAbortFlag(int requestId) {
+    final flag = calloc<Int32>(1);
+    flag.value = 0;
+    _requestAbortFlags[requestId] = flag;
+    return flag;
+  }
+
+  void _freeRequestAbortFlag(int requestId) {
+    final flag = _requestAbortFlags.remove(requestId);
+    if (flag != null) {
+      calloc.free(flag);
+    }
+  }
 
   void _resetAbortFlag() {
     if (!_abortFlagFreed) {
@@ -1018,11 +1083,25 @@ class NativeWorkerIsolate {
     if (message is! WorkerResponse) {
       return;
     }
+    // Always free per-request abort flag only after the worker finishes
+    // executing that request (safe even if caller already timed out).
+    _freeRequestAbortFlag(message.id);
     final completer = _pending.remove(message.id);
     if (completer == null || completer.isCompleted) {
       return;
     }
     if (message is WorkerErrorResponse) {
+      emitVoiceLog(
+        _logger,
+        level: VoiceLogLevel.error,
+        component: 'NativeWorkerIsolate',
+        message: 'Worker returned error response',
+        fields: <String, Object?>{
+          'requestId': message.id,
+          'code': message.code.name,
+          'detail': message.message,
+        },
+      );
       completer.completeError(
         NativeEngineException(code: message.code, message: message.message),
       );
@@ -1081,6 +1160,11 @@ class NativeWorkerIsolate {
     _receivePort.close();
     _exitPort.close();
     _errorPort.close();
+    final remaining = _requestAbortFlags.values.toList(growable: false);
+    _requestAbortFlags.clear();
+    for (final flag in remaining) {
+      calloc.free(flag);
+    }
     if (!_abortFlagFreed) {
       _abortFlagFreed = true;
       calloc.free(_abortFlag);
@@ -1190,6 +1274,10 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
               message: 'Cannot generate when LLM driver is not loaded.',
             );
           }
+          final reqFlagAddr = rawMessage.abortFlagAddress != 0
+              ? rawMessage.abortFlagAddress
+              : init.abortFlagAddress;
+          final reqFlag = Pointer<Int32>.fromAddress(reqFlagAddr);
           final output = active.generate(
             LlmGenerationRequest(
               prompt: rawMessage.prompt,
@@ -1197,8 +1285,8 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
               maxTokens: rawMessage.maxTokens,
               temperature: rawMessage.temperature,
             ),
-            isCancelled: () => abortFlag.value != 0,
-            abortFlagAddress: init.abortFlagAddress,
+            isCancelled: () => reqFlag.value != 0 || abortFlag.value != 0,
+            abortFlagAddress: reqFlagAddr,
           );
           init.replyPort.send(
             WorkerGenerateResponse(
@@ -1255,12 +1343,16 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
               message: 'Cannot transcribe when STT driver is not loaded.',
             );
           }
+          final reqFlagAddr = rawMessage.abortFlagAddress != 0
+              ? rawMessage.abortFlagAddress
+              : init.abortFlagAddress;
+          final reqFlag = Pointer<Int32>.fromAddress(reqFlagAddr);
           final output = active.transcribe(
             rawMessage.pcm,
             sampleRateHz: rawMessage.sampleRateHz,
             forcedLanguage: rawMessage.forcedLanguage,
-            isCancelled: () => abortFlag.value != 0,
-            abortFlagAddress: init.abortFlagAddress,
+            isCancelled: () => reqFlag.value != 0 || abortFlag.value != 0,
+            abortFlagAddress: reqFlagAddr,
           );
           init.replyPort.send(
             WorkerSttResponse(
@@ -1289,12 +1381,16 @@ void _workerIsolateEntryPoint(_WorkerInitMessage init) {
               message: 'Cannot trim silence when VAD driver is not loaded.',
             );
           }
+          final reqFlagAddr = rawMessage.abortFlagAddress != 0
+              ? rawMessage.abortFlagAddress
+              : init.abortFlagAddress;
+          final reqFlag = Pointer<Int32>.fromAddress(reqFlagAddr);
           final output = active.trimSilence(
             rawMessage.pcm,
             sampleRateHz: rawMessage.sampleRateHz,
             enableNoiseSuppression: rawMessage.enableNoiseSuppression,
-            isCancelled: () => abortFlag.value != 0,
-            abortFlagAddress: init.abortFlagAddress,
+            isCancelled: () => reqFlag.value != 0 || abortFlag.value != 0,
+            abortFlagAddress: reqFlagAddr,
           );
           init.replyPort.send(
             WorkerVadResponse(

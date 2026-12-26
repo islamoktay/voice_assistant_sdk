@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
+import 'voice_assistant_strings.dart';
+
 /// Amber-highlighted disambiguation widget displaying top entity candidates as
 /// quick-pick chips.
 ///
@@ -13,10 +15,11 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
     required this.onSelected,
     this.maxCandidates = 3,
     this.fieldLabel,
-    this.prompt = 'Select the intended match',
+    this.prompt,
     this.rawTranscript,
     this.showConfidence = true,
     this.selectedId,
+    this.strings = const VoiceAssistantStrings.english(),
     super.key,
   }) : assert(maxCandidates > 0, 'maxCandidates must be positive');
 
@@ -27,9 +30,10 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
     required ValueChanged<EntityCandidate> onSelected,
     int maxCandidates = 3,
     String? fieldLabel,
-    String prompt = 'Select the intended match',
+    String? prompt,
     bool showConfidence = true,
     String? selectedId,
+    VoiceAssistantStrings strings = const VoiceAssistantStrings.english(),
     Key? key,
   }) {
     return LowConfidenceQuickPickChips(
@@ -43,6 +47,7 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
       rawTranscript: event.rawTranscript,
       showConfidence: showConfidence,
       selectedId: selectedId,
+      strings: strings,
     );
   }
 
@@ -61,8 +66,8 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
   /// Optional human-readable label overriding [field].
   final String? fieldLabel;
 
-  /// Helper instruction shown above the candidate chips.
-  final String prompt;
+  /// Optional override instruction shown above the candidate chips.
+  final String? prompt;
 
   /// Optional raw STT transcript for context.
   final String? rawTranscript;
@@ -72,6 +77,9 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
 
   /// Optional catalog identifier of a currently highlighted candidate.
   final String? selectedId;
+
+  /// Localized copy and accessibility hints for this widget.
+  final VoiceAssistantStrings strings;
 
   @override
   Widget build(BuildContext context) {
@@ -87,13 +95,14 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
         isDark ? const Color(0xFF4D3500) : const Color(0xFFFFE8C2);
 
     final displayField = fieldLabel ?? field;
+    final resolvedPrompt = prompt ?? strings.quickPickPrompt;
     final visibleCandidates =
         candidates.take(maxCandidates).toList(growable: false);
 
     return Semantics(
       container: true,
       liveRegion: true,
-      label: 'Disambiguation needed for $displayField. $prompt',
+      label: 'Disambiguation needed for $displayField. $resolvedPrompt',
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
@@ -129,7 +138,7 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              prompt,
+              resolvedPrompt,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: amberForeground,
               ),
@@ -148,7 +157,7 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
             const SizedBox(height: 10),
             if (visibleCandidates.isEmpty)
               Text(
-                'No suggestions available',
+                strings.quickPickEmpty,
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: amberForeground,
                 ),
@@ -194,7 +203,7 @@ class LowConfidenceQuickPickChips extends StatelessWidget {
       button: true,
       selected: isSelected,
       label: semanticLabel,
-      hint: 'Double tap to select',
+      hint: strings.quickPickTapHint,
       onTap: () => onSelected(candidate),
       child: ExcludeSemantics(
         child: ActionChip(

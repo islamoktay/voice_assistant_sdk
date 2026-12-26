@@ -460,6 +460,67 @@ final class LlamaCppLibraryResolver {
     return defaultLibraryName();
   }
 
+  static bool _ggmlBackendsLoaded = false;
+
+  /// Calls `ggml_backend_load_all()` once when dynamic `ggml` backends are used
+  /// so GPU/CPU backends register even when `LlamaCppLlmEngine` initializes
+  /// without `SttNativeEngine`.
+  static void ensureGgmlBackendsLoaded(
+    DynamicLibrary llamaLibrary, {
+    String? explicitLlamaPath,
+  }) {
+    if (_ggmlBackendsLoaded) {
+      return;
+    }
+
+    DynamicLibrary? candidate;
+    if (llamaLibrary.providesSymbol('ggml_backend_load_all')) {
+      candidate = llamaLibrary;
+    } else if (DynamicLibrary.process()
+        .providesSymbol('ggml_backend_load_all')) {
+      candidate = DynamicLibrary.process();
+    } else {
+      final ggmlName = Platform.isMacOS
+          ? 'libggml.dylib'
+          : (Platform.isAndroid || Platform.isLinux ? 'libggml.so' : null);
+      if (ggmlName != null) {
+        final pathsToTry = <String>[];
+        if (explicitLlamaPath != null && explicitLlamaPath.trim().isNotEmpty) {
+          final parentDir = File(explicitLlamaPath.trim()).parent.path;
+          pathsToTry.add('$parentDir${Platform.pathSeparator}$ggmlName');
+        }
+        pathsToTry.add(ggmlName);
+
+        for (final path in pathsToTry) {
+          try {
+            final lib = DynamicLibrary.open(path);
+            if (lib.providesSymbol('ggml_backend_load_all')) {
+              candidate = lib;
+              break;
+            }
+          } catch (_) {
+            // Try next candidate path.
+          }
+        }
+      }
+    }
+
+    if (candidate == null) {
+      return;
+    }
+
+    try {
+      final loadAll =
+          candidate.lookupFunction<Void Function(), void Function()>(
+        'ggml_backend_load_all',
+      );
+      loadAll();
+      _ggmlBackendsLoaded = true;
+    } catch (_) {
+      // Do not fail initialization if dynamic backend probing is unsupported.
+    }
+  }
+
   /// Opens the stock `llama.cpp` [DynamicLibrary], throwing a typed
   /// [NativeEngineException] with [NativeEngineErrorCode.libraryNotFound] on
   /// failure.
@@ -530,8 +591,12 @@ typedef _MadviseDart = int Function(Pointer<Void>, int, int);
 typedef _MunmapNative = Int32 Function(Pointer<Void>, Size);
 typedef _MunmapDart = int Function(Pointer<Void>, int);
 
-/// Pure-POSIX helper for runtime `sysconf(_SC_PAGESIZE)` checks (Android 15+
-/// 16 KB page-size validation) and `madvise(MADV_WILLNEED)` model pre-warming.
+typedef _VaRuntimePageSizeNative = Int64 Function();
+typedef _VaRuntimePageSizeDart = int Function();
+
+/// Pure-POSIX helper for runtime page-size checks (Android 15+ 16 KB
+/// page-size validation via `va_runtime_page_size` from `page_size_check.c`)
+/// and `madvise(MADV_WILLNEED)` model pre-warming.
 class PosixPageCacheHelper {
   /// Creates a [PosixPageCacheHelper].
   const PosixPageCacheHelper();
@@ -542,19 +607,66 @@ class PosixPageCacheHelper {
   static const int _madvWillNeed = 3;
   static const int _mapFailedAddress = -1;
 
+  static DynamicLibrary? _pageSizeLib;
+  static bool _pageSizeLibAttempted = false;
+
   static int? _scPagesizeConstant() {
     if (Platform.isMacOS || Platform.isIOS) {
       return 29;
     }
-    if (Platform.isLinux || Platform.isAndroid) {
+    if (Platform.isLinux) {
       return 30;
+    }
+    // Never hardcode glibc's 30 on Android (Bionic uses 39). Android resolves
+    // through libvoice_assistant_page_size.so (va_runtime_page_size).
+    return null;
+  }
+
+  static int? _queryNativePageSizeHelper() {
+    try {
+      final process = DynamicLibrary.process();
+      if (process.providesSymbol('va_runtime_page_size')) {
+        final fn = process.lookupFunction<_VaRuntimePageSizeNative,
+            _VaRuntimePageSizeDart>('va_runtime_page_size');
+        final value = fn();
+        return value > 0 ? value : null;
+      }
+    } catch (_) {
+      // Fall through to shared helper library lookup on Android.
+    }
+
+    if (Platform.isAndroid) {
+      if (!_pageSizeLibAttempted) {
+        _pageSizeLibAttempted = true;
+        try {
+          _pageSizeLib = DynamicLibrary.open('libvoice_assistant_page_size.so');
+        } catch (_) {
+          _pageSizeLib = null;
+        }
+      }
+      final lib = _pageSizeLib;
+      if (lib != null && lib.providesSymbol('va_runtime_page_size')) {
+        try {
+          final fn = lib.lookupFunction<_VaRuntimePageSizeNative,
+              _VaRuntimePageSizeDart>('va_runtime_page_size');
+          final value = fn();
+          return value > 0 ? value : null;
+        } catch (_) {
+          return null;
+        }
+      }
     }
     return null;
   }
 
-  /// Queries `sysconf(_SC_PAGESIZE)` and returns the OS memory page size in
-  /// bytes, or `null` on unsupported platforms.
+  /// Queries `va_runtime_page_size()` (Android/iOS) or `sysconf(_SC_PAGESIZE)`
+  /// (desktop macOS/Linux) and returns the OS memory page size in bytes, or
+  /// `null` on unsupported platforms.
   int? runtimePageSizeBytes() {
+    final helperResult = _queryNativePageSizeHelper();
+    if (helperResult != null) {
+      return helperResult;
+    }
     final name = _scPagesizeConstant();
     if (name == null) {
       return null;
@@ -661,6 +773,10 @@ bool _nativeAbortCallback(Pointer<Void> userData) {
 /// background worker isolate.
 NativeLlmDriver createLlamaCppNativeDriver(String? libraryPath) {
   final lib = LlamaCppLibraryResolver.open(explicitPath: libraryPath);
+  LlamaCppLibraryResolver.ensureGgmlBackendsLoaded(
+    lib,
+    explicitLlamaPath: libraryPath,
+  );
   return LlamaCppNativeDriver(lib);
 }
 
@@ -822,6 +938,7 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
   Pointer<LlamaVocab> _vocab = nullptr;
   Pointer<LlamaAdapterLora> _loraAdapter = nullptr;
   ModelBundlePaths? _loadedPaths;
+  int _maxContextTokens = VoiceRuntimeConfig.defaults.maxContextTokens;
   bool _disposed = false;
 
   @override
@@ -939,6 +1056,7 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
       }
 
       _loadedPaths = paths;
+      _maxContextTokens = config.maxContextTokens;
     } catch (_) {
       unload();
       rethrow;
@@ -1058,6 +1176,14 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
         nPromptTokens = actual;
       } finally {
         malloc.free(promptPtr);
+      }
+
+      if (nPromptTokens >= _maxContextTokens) {
+        throw NativeEngineException(
+          code: NativeEngineErrorCode.contextOverflow,
+          message: 'Prompt requires $nPromptTokens tokens, exceeding '
+              'maxContextTokens=$_maxContextTokens.',
+        );
       }
 
       if (isCancelled()) {
