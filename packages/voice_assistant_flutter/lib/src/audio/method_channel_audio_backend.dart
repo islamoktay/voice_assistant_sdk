@@ -55,6 +55,29 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
   static const String defaultInterruptionChannelName =
       'voice_assistant_flutter/audio_interruptions';
 
+  /// Ref-counted multiplexer so multiple Dart consumers (e.g. PTT backend and
+  /// wake-word audio source) share one native `EventChannel` subscription on
+  /// `voice_assistant_flutter/audio_routes` without overwriting the single
+  /// native `routeSink`.
+  static final Map<String, _SharedRouteChannelHub> _routeHubs =
+      <String, _SharedRouteChannelHub>{};
+
+  /// Returns a multiplexed broadcast stream of parsed [AudioInputRoute] lists
+  /// for [channel]. The underlying native subscription is opened on first
+  /// listener and cancelled automatically when the last listener cancels.
+  static Stream<List<AudioInputRoute>> sharedRouteChanges(
+    EventChannel channel,
+  ) {
+    final hub = _routeHubs.putIfAbsent(
+      channel.name,
+      () => _SharedRouteChannelHub(
+        channel: channel,
+        onEmpty: () => _routeHubs.remove(channel.name),
+      ),
+    );
+    return hub.stream;
+  }
+
   final MethodChannel _methodChannel;
   final EventChannel _routeChannel;
   final EventChannel _interruptionChannel;
@@ -71,11 +94,7 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
       final raw = await _methodChannel.invokeMethod<String>(
         'checkMicrophonePermission',
       );
-      return switch (raw) {
-        'granted' => MicrophonePermissionStatus.granted,
-        'denied' => MicrophonePermissionStatus.denied,
-        _ => MicrophonePermissionStatus.unknown,
-      };
+      return _parsePermissionStatus(raw);
     } catch (error, stackTrace) {
       emitVoiceLog(
         logger,
@@ -88,6 +107,39 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
       return MicrophonePermissionStatus.unknown;
     }
   }
+
+  /// Requests OS microphone permission (and optionally Android 12+
+  /// `BLUETOOTH_CONNECT` when [includeBluetoothConnect] is `true`).
+  Future<MicrophonePermissionStatus> requestMicrophonePermission({
+    bool includeBluetoothConnect = false,
+  }) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<String>(
+        'requestMicrophonePermission',
+        <String, Object?>{
+          'includeBluetoothConnect': includeBluetoothConnect,
+        },
+      );
+      return _parsePermissionStatus(raw);
+    } catch (error, stackTrace) {
+      emitVoiceLog(
+        logger,
+        level: VoiceLogLevel.warning,
+        component: 'MethodChannelAudioInputBackend',
+        message: 'Failed to request microphone permission',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return MicrophonePermissionStatus.unknown;
+    }
+  }
+
+  static MicrophonePermissionStatus _parsePermissionStatus(String? raw) =>
+      switch (raw) {
+        'granted' => MicrophonePermissionStatus.granted,
+        'denied' => MicrophonePermissionStatus.denied,
+        _ => MicrophonePermissionStatus.unknown,
+      };
 
   @override
   Future<void> startRecording({
@@ -150,15 +202,8 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
   }
 
   @override
-  Stream<List<AudioInputRoute>> get routeChanges => _routeChanges ??=
-          _routeChannel.receiveBroadcastStream().map<List<AudioInputRoute>>(
-        (Object? raw) {
-          if (raw is List<Object?>) {
-            return parseRoutes(raw.whereType<String>());
-          }
-          return const <AudioInputRoute>[AudioInputRoute.builtInMic];
-        },
-      );
+  Stream<List<AudioInputRoute>> get routeChanges =>
+      _routeChanges ??= sharedRouteChanges(_routeChannel);
 
   @override
   Stream<AudioInterruptionEvent> get interruptions =>
@@ -239,5 +284,56 @@ class MethodChannelAudioInputBackend implements AudioInputBackend {
     };
     final message = raw['message'] is String ? raw['message'] as String : null;
     return AudioInterruptionEvent(reason: reason, message: message);
+  }
+}
+
+final class _SharedRouteChannelHub {
+  _SharedRouteChannelHub({
+    required this.channel,
+    required this.onEmpty,
+  }) {
+    _controller = StreamController<List<AudioInputRoute>>.broadcast(
+      onListen: _start,
+      onCancel: _stop,
+    );
+  }
+
+  final EventChannel channel;
+  final void Function() onEmpty;
+
+  late final StreamController<List<AudioInputRoute>> _controller;
+  StreamSubscription<Object?>? _nativeSub;
+
+  Stream<List<AudioInputRoute>> get stream => _controller.stream;
+
+  void _start() {
+    if (_nativeSub != null) {
+      return;
+    }
+    _nativeSub = channel.receiveBroadcastStream().listen(
+      (Object? raw) {
+        if (raw is List<Object?>) {
+          _controller.add(
+            MethodChannelAudioInputBackend.parseRoutes(
+              raw.whereType<String>(),
+            ),
+          );
+        } else {
+          _controller.add(
+            const <AudioInputRoute>[AudioInputRoute.builtInMic],
+          );
+        }
+      },
+      onError: _controller.addError,
+    );
+  }
+
+  void _stop() {
+    final sub = _nativeSub;
+    _nativeSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+    onEmpty();
   }
 }

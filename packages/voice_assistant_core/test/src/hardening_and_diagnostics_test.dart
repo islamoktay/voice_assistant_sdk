@@ -141,6 +141,95 @@ class _MultiFieldResolver implements EntityResolver {
   }
 }
 
+class _LayeredSwitchModelProvider implements ModelProvider {
+  _LayeredSwitchModelProvider({
+    required this.initial,
+    required this.reverted,
+  });
+
+  final ModelBundlePaths initial;
+  final ModelBundlePaths reverted;
+  bool useReverted = false;
+  int resolveCalls = 0;
+
+  @override
+  Future<ModelBundlePaths> resolvePaths() async {
+    resolveCalls++;
+    return useReverted ? reverted : initial;
+  }
+}
+
+class _FailingOnceStt implements SttEngine {
+  final List<String> loadedPaths = <String>[];
+
+  @override
+  Future<void> load(
+    String modelPath, {
+    VoiceRuntimeConfig config = VoiceRuntimeConfig.defaults,
+  }) async {
+    loadedPaths.add(modelPath);
+    if (modelPath.contains('bad')) {
+      throw StateError('Simulated STT load failure');
+    }
+  }
+
+  @override
+  Future<SttTranscription> transcribe(
+    Int16List pcm, {
+    int sampleRateHz = 16000,
+    String? forcedLanguage,
+  }) async =>
+      const SttTranscription(
+        text: 'ok',
+        language: 'en',
+        duration: Duration(milliseconds: 5),
+      );
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _FailingOnceLlm implements LlmEngine {
+  _FailingOnceLlm({required this.output});
+
+  final String output;
+  final List<String> loadedPaths = <String>[];
+  bool _loaded = false;
+
+  @override
+  bool get isLoaded => _loaded;
+
+  @override
+  Future<void> load(ModelBundlePaths paths, VoiceRuntimeConfig config) async {
+    loadedPaths.add(paths.llmModelPath);
+    if (paths.llmModelPath.contains('bad')) {
+      throw StateError('Simulated LLM load failure');
+    }
+    _loaded = true;
+  }
+
+  @override
+  Future<void> preWarm() async {}
+
+  @override
+  Future<LlmGenerationResult> generate(LlmGenerationRequest request) async =>
+      LlmGenerationResult(
+        text: output,
+        duration: const Duration(milliseconds: 10),
+        tokensGenerated: 8,
+      );
+
+  @override
+  Future<void> unload() async {
+    _loaded = false;
+  }
+
+  @override
+  Future<void> dispose() async {
+    _loaded = false;
+  }
+}
+
 void main() {
   test(
       'VoiceLogBuffer enforces ring cap, minLevel, and swallows handler errors',
@@ -533,5 +622,161 @@ void main() {
     expect(resolved.llmModelPath, otaLlm.path);
     expect(resolved.sttModelPath, '/base/stt.bin');
     expect(resolved.vadModelPath, '/base/vad.bin');
+  });
+
+  test('SDK enforces maxItems during runtime array schema validation',
+      () async {
+    final stt = _CancellableFakeStt(transcript: 'too many');
+    final llm = _CancellableFakeLlm(
+      output: '{"tool":"add_tags","args":{"tags":["a","b","c"]}}',
+    );
+    final registry = InMemoryActionRegistry()
+      ..registerGlobalActions(const <ActionSchema>[
+        ActionSchema(
+          name: 'add_tags',
+          description: 'Add at most 2 tags.',
+          parametersSchema: <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'tags': <String, Object?>{
+                'type': 'array',
+                'minItems': 1,
+                'maxItems': 2,
+                'items': <String, Object?>{'type': 'string'},
+              },
+            },
+            'required': <String>['tags'],
+          },
+        ),
+      ]);
+
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: registry,
+      sttEngine: stt,
+      llmEngine: llm,
+      validateModelFiles: false,
+    );
+    addTearDown(sdk.dispose);
+
+    final events = <VoiceEvent>[];
+    sdk.events.listen(events.add);
+    await sdk.initialize();
+
+    await sdk.feedPcm(Int16List(8000));
+    await Future<void>.delayed(Duration.zero);
+
+    final rejected = events.whereType<VoiceRejected>().last;
+    expect(rejected.reason, VoiceRejectionReason.unrecognized);
+    expect(rejected.message, contains('at most 2'));
+  });
+
+  test('SDK re-resolves model paths after rollback on initialize and LLM load',
+      () async {
+    final sttProvider = _LayeredSwitchModelProvider(
+      initial: const ModelBundlePaths(
+        sttModelPath: '/override/bad_stt.bin',
+        llmModelPath: '/base/llm.gguf',
+      ),
+      reverted: const ModelBundlePaths(
+        sttModelPath: '/base/good_stt.bin',
+        llmModelPath: '/base/llm.gguf',
+      ),
+    );
+    final stt = _FailingOnceStt();
+    final sttWatchdog = RollbackWatchdog(
+      activeArtifactPath: '/override/bad_stt.bin',
+      lastKnownGoodPath: '/base/good_stt.bin',
+      rollbackAction: (String active, String backup) async {
+        sttProvider.useReverted = true;
+      },
+    );
+    addTearDown(sttWatchdog.dispose);
+
+    final sttSdk = VoiceAssistantSdk(
+      modelProvider: sttProvider,
+      actionRegistry: InMemoryActionRegistry(),
+      sttEngine: stt,
+      rollbackWatchdog: sttWatchdog,
+      validateModelFiles: false,
+    );
+    addTearDown(sttSdk.dispose);
+
+    await sttSdk.initialize();
+    expect(sttSdk.state, VoiceSessionState.ready);
+    expect(stt.loadedPaths, <String>[
+      '/override/bad_stt.bin',
+      '/base/good_stt.bin',
+    ]);
+
+    final llmProvider = _LayeredSwitchModelProvider(
+      initial: const ModelBundlePaths(
+        sttModelPath: '/base/good_stt.bin',
+        llmModelPath: '/override/bad_llm.gguf',
+      ),
+      reverted: const ModelBundlePaths(
+        sttModelPath: '/base/good_stt.bin',
+        llmModelPath: '/base/good_llm.gguf',
+      ),
+    );
+    final llm = _FailingOnceLlm(
+      output: '{"tool":"ping","args":{}}',
+    );
+    final llmWatchdog = RollbackWatchdog(
+      activeArtifactPath: '/override/bad_llm.gguf',
+      lastKnownGoodPath: '/base/good_llm.gguf',
+      rollbackAction: (String active, String backup) async {
+        llmProvider.useReverted = true;
+      },
+    );
+    addTearDown(llmWatchdog.dispose);
+
+    final registry = InMemoryActionRegistry()
+      ..registerGlobalActions(const <ActionSchema>[
+        ActionSchema(
+          name: 'ping',
+          description: 'Ping.',
+          parametersSchema: <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{},
+          },
+        ),
+      ]);
+
+    final llmSdk = VoiceAssistantSdk(
+      modelProvider: llmProvider,
+      actionRegistry: registry,
+      sttEngine: _CancellableFakeStt(transcript: 'ping please'),
+      llmEngine: llm,
+      rollbackWatchdog: llmWatchdog,
+      validateModelFiles: false,
+    );
+    addTearDown(llmSdk.dispose);
+
+    final events = <VoiceEvent>[];
+    llmSdk.events.listen(events.add);
+    await llmSdk.initialize();
+    await llmSdk.feedPcm(Int16List(8000));
+    await Future<void>.delayed(Duration.zero);
+
+    expect(llm.loadedPaths, <String>[
+      '/override/bad_llm.gguf',
+      '/base/good_llm.gguf',
+    ]);
+    expect(events.whereType<VoiceActionDraft>().single.tool, 'ping');
+  });
+
+  test('VoiceRejectionReason includes permissionDenied', () {
+    const event = VoiceRejected(
+      reason: VoiceRejectionReason.permissionDenied,
+      rawTranscript: '',
+      message: 'Mic denied',
+    );
+    expect(event.reason, VoiceRejectionReason.permissionDenied);
   });
 }

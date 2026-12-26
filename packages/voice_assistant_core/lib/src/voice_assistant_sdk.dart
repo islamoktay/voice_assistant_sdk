@@ -262,21 +262,44 @@ class VoiceAssistantSdk {
 
       await rollbackWatchdog?.beginLoadAttempt();
       try {
-        final vad = vadEngine;
-        final vadPath = resolved.vadModelPath;
-        if (vad != null && vadPath != null) {
-          await vad.load(vadPath);
+        await _loadVadAndStt(resolved);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+      } catch (error) {
+        if (_state == VoiceSessionState.disposed) {
+          rethrow;
+        }
+        final rollback =
+            await rollbackWatchdog?.recordLoadFailure(cause: error);
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+        if (rollback == null || !rollback.reverted) {
+          rethrow;
+        }
+        emitVoiceLog(
+          logger,
+          level: VoiceLogLevel.warning,
+          component: 'VoiceAssistantSdk',
+          message: 'Retrying SDK initialization after rollback revert',
+        );
+        final refreshed = await modelProvider.resolvePaths();
+        if (_state == VoiceSessionState.disposed) {
+          return;
+        }
+        if (validateModelFiles) {
+          final validator = modelFileValidator ?? _defaultValidateModelFiles;
+          await validator(refreshed);
           if (_state == VoiceSessionState.disposed) {
             return;
           }
         }
-
-        final stt = sttEngine;
-        if (stt != null) {
-          await stt.load(resolved.sttModelPath, config: config);
-          if (_state == VoiceSessionState.disposed) {
-            return;
-          }
+        _resolvedModels = refreshed;
+        await rollbackWatchdog?.beginLoadAttempt();
+        await _loadVadAndStt(refreshed);
+        if (_state == VoiceSessionState.disposed) {
+          return;
         }
       } finally {
         if (_state != VoiceSessionState.disposed) {
@@ -312,6 +335,22 @@ class VoiceAssistantSdk {
         }
       }
       rethrow;
+    }
+  }
+
+  Future<void> _loadVadAndStt(ModelBundlePaths resolved) async {
+    final vad = vadEngine;
+    final vadPath = resolved.vadModelPath;
+    if (vad != null && vadPath != null) {
+      await vad.load(vadPath);
+      if (_state == VoiceSessionState.disposed) {
+        return;
+      }
+    }
+
+    final stt = sttEngine;
+    if (stt != null) {
+      await stt.load(resolved.sttModelPath, config: config);
     }
   }
 
@@ -1169,8 +1208,20 @@ class VoiceAssistantSdk {
         if (rollback == null || !rollback.reverted) {
           rethrow;
         }
+        final refreshedModels = await modelProvider.resolvePaths();
+        if (isStale()) {
+          return;
+        }
+        if (validateModelFiles) {
+          final validator = modelFileValidator ?? _defaultValidateModelFiles;
+          await validator(refreshedModels);
+          if (isStale()) {
+            return;
+          }
+        }
+        _resolvedModels = refreshedModels;
         await rollbackWatchdog?.beginLoadAttempt();
-        await llm.load(models, config);
+        await llm.load(refreshedModels, config);
         if (!isStale()) {
           await rollbackWatchdog?.completeLoadAttempt();
         }
@@ -1856,6 +1907,12 @@ class VoiceAssistantSdk {
     final minItems = schema['minItems'];
     if (minItems is int && value.length < minItems) {
       return 'Array at "$path" must have at least $minItems item(s), '
+          'got ${value.length}.';
+    }
+
+    final maxItems = schema['maxItems'];
+    if (maxItems is int && value.length > maxItems) {
+      return 'Array at "$path" must have at most $maxItems item(s), '
           'got ${value.length}.';
     }
 

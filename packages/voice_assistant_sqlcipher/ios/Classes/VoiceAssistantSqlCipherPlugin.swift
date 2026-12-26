@@ -4,8 +4,12 @@ import SQLCipher
 
 /// Flutter plugin bridging iOS SQLCipher encrypted SQLite operations for
 /// `PlatformSqlCipherDatabase`.
+///
+/// All database operations execute on a dedicated serial queue so SQLCipher
+/// PBKDF2 key derivation and disk I/O never stall the main UI thread.
 public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
   private static let channelName = "voice_assistant_sqlcipher/db"
+  private let dbQueue = DispatchQueue(label: "com.voiceassistant.sqlcipher.db")
   private var db: OpaquePointer?
 
   public static func register(with registrar: FlutterPluginRegistrar) {
@@ -18,7 +22,9 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
   }
 
   deinit {
-    closeDatabase()
+    dbQueue.sync {
+      closeDatabase()
+    }
   }
 
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -30,11 +36,15 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
         result(FlutterError(code: "INVALID_ARGS", message: "path and key are required.", details: nil))
         return
       }
-      do {
-        try openDatabase(path: path, key: key)
-        result(nil)
-      } catch {
-        result(FlutterError(code: "SQLCIPHER_ERROR", message: error.localizedDescription, details: nil))
+      dbQueue.async {
+        do {
+          try self.openDatabase(path: path, key: key)
+          DispatchQueue.main.async { result(nil) }
+        } catch {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "SQLCIPHER_ERROR", message: error.localizedDescription, details: nil))
+          }
+        }
       }
     case "execute":
       guard let sql = args?["sql"] as? String else {
@@ -42,11 +52,15 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
         return
       }
       let params = args?["arguments"] as? [Any?] ?? []
-      do {
-        try executeSql(sql: sql, arguments: params)
-        result(nil)
-      } catch {
-        result(FlutterError(code: "SQLCIPHER_ERROR", message: error.localizedDescription, details: nil))
+      dbQueue.async {
+        do {
+          try self.executeSql(sql: sql, arguments: params)
+          DispatchQueue.main.async { result(nil) }
+        } catch {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "SQLCIPHER_ERROR", message: error.localizedDescription, details: nil))
+          }
+        }
       }
     case "query":
       guard let sql = args?["sql"] as? String else {
@@ -54,15 +68,21 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
         return
       }
       let params = args?["arguments"] as? [Any?] ?? []
-      do {
-        let rows = try querySql(sql: sql, arguments: params)
-        result(rows)
-      } catch {
-        result(FlutterError(code: "SQLCIPHER_ERROR", message: error.localizedDescription, details: nil))
+      dbQueue.async {
+        do {
+          let rows = try self.querySql(sql: sql, arguments: params)
+          DispatchQueue.main.async { result(rows) }
+        } catch {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "SQLCIPHER_ERROR", message: error.localizedDescription, details: nil))
+          }
+        }
       }
     case "close":
-      closeDatabase()
-      result(nil)
+      dbQueue.async {
+        self.closeDatabase()
+        DispatchQueue.main.async { result(nil) }
+      }
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -162,14 +182,19 @@ public class VoiceAssistantSqlCipherPlugin: NSObject, FlutterPlugin {
       let paramIndex = Int32(idx + 1)
       if raw == nil || raw is NSNull {
         sqlite3_bind_null(statement, paramIndex)
-      } else if let boolVal = raw as? Bool {
-        sqlite3_bind_int64(statement, paramIndex, boolVal ? 1 : 0)
-      } else if let intVal = raw as? Int {
-        sqlite3_bind_int64(statement, paramIndex, Int64(intVal))
-      } else if let int64Val = raw as? Int64 {
-        sqlite3_bind_int64(statement, paramIndex, int64Val)
-      } else if let doubleVal = raw as? Double {
-        sqlite3_bind_double(statement, paramIndex, doubleVal)
+      } else if let number = raw as? NSNumber {
+        // Distinguish CFBoolean from integer/float NSNumber values so 0, 1,
+        // and 1.0 retain their true SQLite types under Obj-C bridging.
+        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+          sqlite3_bind_int64(statement, paramIndex, number.boolValue ? 1 : 0)
+        } else {
+          let objCType = String(cString: number.objCType)
+          if objCType == "f" || objCType == "d" {
+            sqlite3_bind_double(statement, paramIndex, number.doubleValue)
+          } else {
+            sqlite3_bind_int64(statement, paramIndex, number.int64Value)
+          }
+        }
       } else if let strVal = raw as? String {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(statement, paramIndex, strVal, -1, transient)

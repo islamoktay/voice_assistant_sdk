@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Workspace verification (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.x'
+          channel: stable
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run workspace verification script
+        run: ./scripts/verify_workspace.sh
+
+      - name: Validate iOS podspecs (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if command -v pod >/dev/null 2>&1; then
+            pod ipc spec packages/voice_assistant_flutter/ios/voice_assistant_flutter.podspec >/dev/null
+            pod ipc spec packages/voice_assistant_native/ios/voice_assistant_native.podspec >/dev/null
+            pod ipc spec packages/voice_assistant_sqlcipher/ios/voice_assistant_sqlcipher.podspec >/dev/null
+          else
+            echo "SKIP: CocoaPods not installed."
+          fi

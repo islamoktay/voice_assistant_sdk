@@ -18,7 +18,7 @@ fail() {
   exit 1
 }
 
-step "1/6 Checking package boundaries and forbidden git artifacts"
+step "1/7 Checking package boundaries and forbidden git artifacts"
 
 # Verify zero model weights or native binaries are tracked in git.
 tracked_binaries="$(
@@ -164,23 +164,23 @@ if errors:
 print("OK: Package boundaries verified (core, flutter, native, sqlcipher).")
 PY
 
-step "2/6 Resolving workspace dependencies (flutter pub get)"
+step "2/7 Resolving workspace dependencies (flutter pub get)"
 flutter pub get
 
-step "3/6 Checking Dart formatting"
+step "3/7 Checking Dart formatting"
 dart format --output=none --set-exit-if-changed packages/
 
-step "4/6 Running strict static analysis"
+step "4/7 Running strict static analysis"
 dart analyze --fatal-infos packages/
 
-step "5/6 Running Dart & Flutter package and example tests"
+step "5/7 Running Dart & Flutter package and example tests"
 (cd packages/voice_assistant_core && dart test)
 (cd packages/voice_assistant_flutter && flutter test)
 (cd packages/voice_assistant_native && flutter test)
 (cd packages/voice_assistant_sqlcipher && flutter test)
 (cd examples/airline_crew_demo && flutter pub get && dart analyze --fatal-infos && flutter test)
 
-step "6/6 Running Python benchmark & ML pipeline checks"
+step "6/7 Running Python benchmark & ML pipeline checks"
 python3 -m unittest benchmarks/hardware_poc/test_score_results.py
 python3 -c "import json; d=json.load(open('benchmarks/hardware_poc/corpus_v1.json')); assert len(d)==30, f'Expected 30 corpus entries, got {len(d)}'"
 python3 -m unittest ml/lora_pipeline/test_generate_dataset.py
@@ -188,5 +188,26 @@ python3 -m py_compile \
   ml/lora_pipeline/generate_dataset.py \
   ml/lora_pipeline/train_lora.py \
   ml/lora_pipeline/eval_gguf.py
+
+step "7/7 Running shell syntax and native C helper checks"
+bash -n scripts/build_native_libs.sh scripts/fetch_models.sh scripts/verify_workspace.sh
+cmp -s \
+  packages/voice_assistant_native/src/page_size_check.c \
+  packages/voice_assistant_native/ios/Classes/page_size_check.c \
+  || fail "page_size_check.c in src/ and ios/Classes/ have drifted out of sync."
+echo "OK: Shell scripts valid and page_size_check.c copies match."
+
+if command -v cc >/dev/null 2>&1; then
+  tmp_obj="$(mktemp /tmp/va_page_size_check.XXXXXX.o)"
+  trap 'rm -f "${tmp_obj}"' EXIT
+  cc -std=c11 -Wall -Wextra -Werror -c \
+    packages/voice_assistant_native/src/page_size_check.c \
+    -o "${tmp_obj}"
+  rm -f "${tmp_obj}"
+  trap - EXIT
+  echo "OK: page_size_check.c compiled cleanly with -Wall -Wextra -Werror."
+else
+  echo "SKIP: cc not installed; skipping page_size_check.c compile check."
+fi
 
 printf '\nAll workspace checks passed.\n'

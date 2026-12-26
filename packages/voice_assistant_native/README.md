@@ -76,22 +76,19 @@ flutter build apk -PwhisperCppDir=/path/to/stock/whisper.cpp
 
 ## iOS CocoaPods Build
 
-`ios/voice_assistant_native.podspec` compiles `src/page_size_check.c` and
-auto-discovers prebuilt `llama.xcframework` / `whisper.xcframework` placed in
-gitignored `ios/Frameworks/` (by `scripts/build_native_libs.sh --platform ios`).
-Alternatively, stock upstream source directories can be supplied at
-`pod install` time:
+`ios/voice_assistant_native.podspec` compiles `Classes/page_size_check.c`
+(kept byte-identical to `src/page_size_check.c`) and auto-discovers prebuilt
+dynamic `llama.xcframework` / `whisper.xcframework` placed in gitignored
+`ios/Frameworks/` by:
 
 ```bash
-VOICE_ASSISTANT_LLAMA_CPP_DIR=/path/to/stock/llama.cpp \
-VOICE_ASSISTANT_WHISPER_CPP_DIR=/path/to/stock/whisper.cpp \
-pod install
+./scripts/build_native_libs.sh --platform ios
 ```
 
-Expected artifact paths relative to those directories:
-
-- `$VOICE_ASSISTANT_LLAMA_CPP_DIR/build-apple/llama.xcframework`
-- `$VOICE_ASSISTANT_WHISPER_CPP_DIR/build-apple/whisper.xcframework`
+CocoaPods rejects parent-directory (`../`) and external absolute paths, so
+`scripts/build_native_libs.sh --platform ios` packages both frameworks into
+`ios/Frameworks/` with `whisper.cpp`'s embedded `ggml` symbols hidden to avoid
+duplicate `_ggml_*` link collisions.
 
 Neither model weights nor precompiled `.xcframework` / `.so` binaries are
 committed to git.

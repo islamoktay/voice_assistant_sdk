@@ -42,6 +42,8 @@ class MethodChannelWakeWordAudioSource
 
   int _currentSampleRateHz = 16000;
   Stream<List<AudioInputRoute>>? _routeChanges;
+  StreamController<Int16List>? _frameController;
+  StreamSubscription<Object?>? _frameSub;
 
   @override
   int get currentSampleRateHz => _currentSampleRateHz;
@@ -49,40 +51,67 @@ class MethodChannelWakeWordAudioSource
   @override
   Stream<Int16List> startFrameStream({int sampleRateHz = 16000}) {
     _currentSampleRateHz = sampleRateHz;
-    unawaited(
-      _methodChannel.invokeMethod<int>(
-        'startFrameStream',
-        <String, Object?>{'sampleRateHz': sampleRateHz},
-      ).then((int? actualRate) {
-        if (actualRate != null && actualRate > 0) {
-          _currentSampleRateHz = actualRate;
-        }
-      }).catchError((Object error, StackTrace stackTrace) {
-        emitVoiceLog(
-          logger,
-          level: VoiceLogLevel.error,
-          component: 'MethodChannelWakeWordAudioSource',
-          message: 'Failed to start native wake-word frame stream',
-          error: error,
-          stackTrace: stackTrace,
-        );
-      }),
-    );
+    unawaited(_cancelFrameSubscription());
 
-    return _frameChannel.receiveBroadcastStream().expand<Int16List>(
-      (Object? raw) {
-        if (raw is Uint8List && raw.isNotEmpty) {
-          return <Int16List>[
-            MethodChannelAudioInputBackend.decodeLittleEndianPcm16(raw),
-          ];
+    var invokeStarted = false;
+    late final StreamController<Int16List> controller;
+    controller = StreamController<Int16List>.broadcast(
+      onListen: () {
+        if (invokeStarted || controller.isClosed) {
+          return;
         }
-        return const <Int16List>[];
+        invokeStarted = true;
+
+        // Subscribe to the native EventChannel before invoking startFrameStream
+        // so initial frames are never dropped and MethodChannel errors
+        // propagate directly to stream listeners (e.g., WakeWordTrigger.onError).
+        _frameSub = _frameChannel.receiveBroadcastStream().listen(
+          (Object? raw) {
+            if (raw is Uint8List && raw.isNotEmpty && !controller.isClosed) {
+              controller.add(
+                MethodChannelAudioInputBackend.decodeLittleEndianPcm16(raw),
+              );
+            }
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (!controller.isClosed) {
+              controller.addError(error, stackTrace);
+            }
+          },
+        );
+
+        unawaited(
+          _methodChannel.invokeMethod<int>(
+            'startFrameStream',
+            <String, Object?>{'sampleRateHz': sampleRateHz},
+          ).then((int? actualRate) {
+            if (actualRate != null && actualRate > 0) {
+              _currentSampleRateHz = actualRate;
+            }
+          }).catchError((Object error, StackTrace stackTrace) {
+            emitVoiceLog(
+              logger,
+              level: VoiceLogLevel.error,
+              component: 'MethodChannelWakeWordAudioSource',
+              message: 'Failed to start native wake-word frame stream',
+              error: error,
+              stackTrace: stackTrace,
+            );
+            if (!controller.isClosed) {
+              controller.addError(error, stackTrace);
+            }
+          }),
+        );
       },
     );
+    _frameController = controller;
+
+    return controller.stream;
   }
 
   @override
   Future<void> stopFrameStream() async {
+    await _cancelFrameSubscription();
     try {
       await _methodChannel.invokeMethod<void>('stopFrameStream');
     } catch (error, stackTrace) {
@@ -94,6 +123,17 @@ class MethodChannelWakeWordAudioSource
         error: error,
         stackTrace: stackTrace,
       );
+    }
+  }
+
+  Future<void> _cancelFrameSubscription() async {
+    final sub = _frameSub;
+    _frameSub = null;
+    final controller = _frameController;
+    _frameController = null;
+    await sub?.cancel();
+    if (controller != null && !controller.isClosed) {
+      await controller.close();
     }
   }
 
@@ -117,16 +157,7 @@ class MethodChannelWakeWordAudioSource
 
   @override
   Stream<List<AudioInputRoute>> get routeChanges => _routeChanges ??=
-          _routeChannel.receiveBroadcastStream().map<List<AudioInputRoute>>(
-        (Object? raw) {
-          if (raw is List<Object?>) {
-            return MethodChannelAudioInputBackend.parseRoutes(
-              raw.whereType<String>(),
-            );
-          }
-          return const <AudioInputRoute>[AudioInputRoute.builtInMic];
-        },
-      );
+      MethodChannelAudioInputBackend.sharedRouteChanges(_routeChannel);
 
   @override
   Future<void> dispose() async {

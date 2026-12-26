@@ -186,6 +186,58 @@ void main() {
       );
       expect(LlamaCppLibraryResolver.resolvePath(), isNotNull);
     });
+
+    test('verifyLlamaAbi passes on null/0 and throws on struct size mismatch',
+        () {
+      const helper = PosixPageCacheHelper();
+      expect(() => helper.verifyLlamaAbi(), returnsNormally);
+      expect(
+        () => helper.verifyLlamaAbi(
+          nativeModelParamsSize: 0,
+          nativeContextParamsSize: 0,
+        ),
+        returnsNormally,
+      );
+      expect(
+        () => helper.verifyLlamaAbi(nativeModelParamsSize: 1),
+        throwsA(
+          isA<NativeEngineException>()
+              .having(
+                  (e) => e.code, 'code', NativeEngineErrorCode.modelLoadFailed)
+              .having(
+                  (e) => e.message, 'message', contains('llama_model_params')),
+        ),
+      );
+      expect(
+        () => helper.verifyLlamaAbi(nativeContextParamsSize: 1),
+        throwsA(
+          isA<NativeEngineException>()
+              .having(
+                  (e) => e.code, 'code', NativeEngineErrorCode.modelLoadFailed)
+              .having(
+                (e) => e.message,
+                'message',
+                contains('llama_context_params'),
+              ),
+        ),
+      );
+    });
+
+    test('verifyWhisperAbi passes on null/0 and throws on struct size mismatch',
+        () {
+      expect(() => verifyWhisperAbi(), returnsNormally);
+      expect(() => verifyWhisperAbi(nativeFullParamsSize: 0), returnsNormally);
+      expect(
+        () => verifyWhisperAbi(nativeFullParamsSize: 1),
+        throwsA(
+          isA<NativeEngineException>()
+              .having(
+                  (e) => e.code, 'code', NativeEngineErrorCode.modelLoadFailed)
+              .having(
+                  (e) => e.message, 'message', contains('whisper_full_params')),
+        ),
+      );
+    });
   });
 
   group('LlamaCppLlmEngine graceful error handling', () {

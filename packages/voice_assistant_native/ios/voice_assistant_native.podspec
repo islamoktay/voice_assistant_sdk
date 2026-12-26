@@ -12,18 +12,17 @@ precompiled binaries in git.
   s.author           = { 'voice_assistant_sdk' => 'maintainers@example.com' }
 
   s.source           = { :path => '.' }
-  s.source_files     = '../src/page_size_check.c'
+  # Mirrored from ../src/page_size_check.c (enforced byte-identical by
+  # scripts/verify_workspace.sh) because CocoaPods rejects parent-directory
+  # traversal ('../') in s.source_files.
+  s.source_files     = 'Classes/page_size_check.c'
   s.public_header_files = []
   s.platform         = :ios, '15.0'
 
-  # Auto-discover prebuilt xcframeworks dropped into ios/Frameworks/ (gitignored)
-  # by scripts/build_native_libs.sh for zero-MDM self-contained builds, or
-  # supplied via VOICE_ASSISTANT_LLAMA_CPP_DIR / VOICE_ASSISTANT_WHISPER_CPP_DIR.
-  # Zero custom asset-loader forks are used; weights load from filesystem paths.
-  # NOTE: To prevent duplicate ggml_* symbol collisions when both llama and
-  # whisper are linked into a single iOS binary, build them as dynamic
-  # frameworks or isolate whisper's embedded ggml symbols via
-  # scripts/build_native_libs.sh --platform ios.
+  # Auto-discover prebuilt dynamic xcframeworks dropped into ios/Frameworks/
+  # (gitignored) by scripts/build_native_libs.sh --platform ios for zero-MDM
+  # self-contained builds. CocoaPods rejects absolute/external paths outside
+  # the pod root, so all vendored frameworks must live under Frameworks/.
   vendored = []
 
   local_frameworks_dir = File.join(__dir__, 'Frameworks')
@@ -32,19 +31,6 @@ precompiled binaries in git.
     vendored << File.join('Frameworks', fw_name) if File.directory?(local_fw)
   end
 
-  llama_dir = ENV['VOICE_ASSISTANT_LLAMA_CPP_DIR']
-  if llama_dir && File.directory?(llama_dir)
-    llama_xcframework = File.join(llama_dir, 'build-apple', 'llama.xcframework')
-    vendored << llama_xcframework if File.directory?(llama_xcframework)
-  end
-
-  whisper_dir = ENV['VOICE_ASSISTANT_WHISPER_CPP_DIR']
-  if whisper_dir && File.directory?(whisper_dir)
-    whisper_xcframework = File.join(whisper_dir, 'build-apple', 'whisper.xcframework')
-    vendored << whisper_xcframework if File.directory?(whisper_xcframework)
-  end
-
-  vendored.uniq!
   s.vendored_frameworks = vendored unless vendored.empty?
 
   s.pod_target_xcconfig = {

@@ -109,7 +109,8 @@ class VoiceRejectedRetryBar extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Icon(
-                    reason == VoiceRejectionReason.audioInterrupted
+                    (reason == VoiceRejectionReason.audioInterrupted ||
+                            reason == VoiceRejectionReason.permissionDenied)
                         ? Icons.mic_off_outlined
                         : Icons.error_outline_rounded,
                     color: colorScheme.onErrorContainer,

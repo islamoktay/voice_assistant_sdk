@@ -5,10 +5,11 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 
+import 'llama_cpp_bindings.dart';
 import 'native_worker_isolate.dart';
 
 // ---------------------------------------------------------------------------
-// Stock whisper.cpp C API Bindings (ggml-org/whisper.cpp v1.7.x ABI)
+// Stock whisper.cpp C API Bindings (ggml-org/whisper.cpp v1.9.6 ABI)
 // ---------------------------------------------------------------------------
 //
 // Provisional pre-T07 default STT runtime using unmodified upstream stock
@@ -526,12 +527,40 @@ NativeSttDriver createWhisperCppSttDriver(String? libraryPath) {
   return WhisperCppNativeSttDriver(lib);
 }
 
+/// Verifies that Dart's mirrored [WhisperFullParams] matches the C ABI size
+/// reported by `va_whisper_full_params_size()` when compiled with
+/// `VA_CHECK_WHISPER_ABI`.
+///
+/// Throws [NativeEngineException] with [NativeEngineErrorCode.modelLoadFailed]
+/// on mismatch.
+void verifyWhisperAbi({
+  int? nativeFullParamsSize,
+  PosixPageCacheHelper pageCacheHelper = const PosixPageCacheHelper(),
+}) {
+  final nativeSize =
+      nativeFullParamsSize ?? pageCacheHelper.nativeWhisperFullParamsSize();
+  final dartSize = sizeOf<WhisperFullParams>();
+  if (nativeSize != null && nativeSize > 0 && nativeSize != dartSize) {
+    throw NativeEngineException(
+      code: NativeEngineErrorCode.modelLoadFailed,
+      message: 'whisper.cpp C-ABI mismatch for whisper_full_params: '
+          'native=$nativeSize bytes, dart=$dartSize bytes. '
+          'Rebuild against pinned whisper.cpp '
+          '${PosixPageCacheHelper.pinnedWhisperRef}.',
+    );
+  }
+}
+
 /// Synchronous `dart:ffi` STT driver wrapping unmodified stock `whisper.cpp`.
 ///
 /// Always enforces `task="transcribe"` (`params.translate = false`).
 class WhisperCppNativeSttDriver implements NativeSttDriver {
   /// Resolves required and optional C symbols from [library].
-  WhisperCppNativeSttDriver(DynamicLibrary library) {
+  WhisperCppNativeSttDriver(
+    DynamicLibrary library, {
+    PosixPageCacheHelper pageCacheHelper = const PosixPageCacheHelper(),
+  }) {
+    verifyWhisperAbi(pageCacheHelper: pageCacheHelper);
     try {
       _contextDefaultParams = library.lookupFunction<
           _WhisperContextDefaultParamsNative,

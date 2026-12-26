@@ -28,6 +28,9 @@ dependencies:
     path: ../voice_assistant_sdk/packages/voice_assistant_core
   voice_assistant_flutter:
     path: ../voice_assistant_sdk/packages/voice_assistant_flutter
+  # Optional: include when using encrypted on-device telemetry storage.
+  voice_assistant_sqlcipher:
+    path: ../voice_assistant_sdk/packages/voice_assistant_sqlcipher
   voice_assistant_native:
     path: ../voice_assistant_sdk/packages/voice_assistant_native
 
@@ -50,6 +53,11 @@ dependencies:
     git:
       url: https://github.com/islamoktay/voice_assistant_sdk.git
       path: packages/voice_assistant_flutter
+      ref: main
+  voice_assistant_sqlcipher:
+    git:
+      url: https://github.com/islamoktay/voice_assistant_sdk.git
+      path: packages/voice_assistant_sqlcipher
       ref: main
   voice_assistant_native:
     git:
@@ -367,108 +375,38 @@ class AppPiiRedactor implements PiiRedactor {
 
 ---
 
-## 4. Live Microphone Capture (`AudioInputBackend` + `PlatformAudioInputAdapter`)
+## 4. Live Microphone Capture (`MethodChannelAudioInputBackend` + `PlatformAudioInputAdapter`)
 
-Wrap your platform recorder (e.g., `record` streaming 16 kHz mono PCM16, or custom Android `AudioRecord` / iOS `AVAudioEngine` channels) in `AudioInputBackend`, and pass it into `PlatformAudioInputAdapter` to gain:
+`voice_assistant_flutter` ships a built-in Android/iOS backend (`MethodChannelAudioInputBackend`) wired directly to `VoiceAssistantFlutterPlugin` (`AudioRecord` / `AVAudioEngine`), so you do not need to hand-write platform channels. Pair it with `PlatformAudioInputAdapter` to gain:
 
 - 16 kHz mono 16-bit PCM enforcement
 - Configurable max-duration haptic auto-stop (12–15 s default)
 - `< 300 ms` accidental-tap discard
-- Bluetooth headset > wired headset > built-in mic routing priority
+- Bluetooth LE Audio / SCO > wired headset > built-in mic routing priority (multiplexed safely with wake-word listening)
 - OS audio-focus interruption abort handling
 - Peak-clipping protection
 
 ```dart
-import 'dart:async';
-import 'dart:typed_data';
-
 import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
 
-/// Template backend bridging a streaming 16 kHz mono PCM16 platform recorder
-/// (e.g., package:record AudioRecorder.startStream or native channels).
-class StreamingPcmAudioBackend implements AudioInputBackend {
-  final BytesBuilder _pcmBytes = BytesBuilder(copy: false);
-  final StreamController<List<AudioInputRoute>> _routeChanges =
-      StreamController<List<AudioInputRoute>>.broadcast();
-  final StreamController<AudioInterruptionEvent> _interruptions =
-      StreamController<AudioInterruptionEvent>.broadcast();
+Future<PlatformAudioInputAdapter> createAudioAdapter({
+  Future<void> Function()? beforeCaptureStart,
+}) async {
+  final backend = MethodChannelAudioInputBackend();
 
-  StreamSubscription<Uint8List>? _audioSub;
-
-  @override
-  Stream<List<AudioInputRoute>>? get routeChanges => _routeChanges.stream;
-
-  @override
-  Stream<AudioInterruptionEvent>? get interruptions => _interruptions.stream;
-
-  @override
-  Future<void> startRecording({
-    required AudioCaptureConfig config,
-    required AudioInputRoute route,
-  }) async {
-    _pcmBytes.clear();
-
-    // Replace with your recorder plugin call, e.g.:
-    // final stream = await _recorder.startStream(const RecordConfig(
-    //   encoder: AudioEncoder.pcm16bits,
-    //   sampleRate: 16000,
-    //   numChannels: 1,
-    //   autoGain: true,
-    // ));
-    // _audioSub = stream.listen(_pcmBytes.add);
-    //
-    // Note: forward OS audio-focus loss / disconnect events to:
-    // _interruptions.add(const AudioInterruptionEvent(
-    //   reason: AudioInterruptionReason.audioFocusLoss,
-    // ));
+  // Check and request runtime microphone permission (and BLUETOOTH_CONNECT on Android 12+).
+  var status = await backend.checkMicrophonePermission();
+  if (status != MicrophonePermissionStatus.granted) {
+    status = await backend.requestMicrophonePermission(
+      includeBluetoothConnect: true,
+    );
   }
 
-  @override
-  Future<Int16List> stopRecording() async {
-    await _audioSub?.cancel();
-    _audioSub = null;
-    // Also stop the underlying recorder here (e.g. await _recorder.stop()).
-
-    final raw = _pcmBytes.takeBytes();
-    final evenLength = raw.length & ~1;
-    final view = ByteData.sublistView(raw, 0, evenLength);
-    final samples = Int16List(evenLength ~/ 2);
-    for (var i = 0; i < samples.length; i++) {
-      samples[i] = view.getInt16(i * 2, Endian.little);
-    }
-    return samples;
-  }
-
-  @override
-  Future<void> abortRecording() async {
-    await _audioSub?.cancel();
-    _audioSub = null;
-    _pcmBytes.clear();
-    // Cancel/stop the underlying recorder and discard buffered audio.
-  }
-
-  @override
-  Future<List<AudioInputRoute>> getAvailableRoutes() async {
-    // Query connected Bluetooth / wired devices via platform audio session API.
-    return const <AudioInputRoute>[AudioInputRoute.builtInMic];
-  }
-
-  @override
-  Future<void> selectInputRoute(AudioInputRoute route) async {
-    // Apply preferred input route via platform audio session API.
-  }
-
-  @override
-  Future<void> dispose() async {
-    await abortRecording();
-    await _routeChanges.close();
-    await _interruptions.close();
-  }
-}
-
-PlatformAudioInputAdapter createAudioAdapter() {
   return PlatformAudioInputAdapter(
-    backend: StreamingPcmAudioBackend(),
+    backend: backend,
+    // Optional: serialize wake-word mic release before PTT opens the recorder.
+    // Pass `wakeTrigger.releaseForPtt` when using WakeWordTrigger.
+    beforeCaptureStart: beforeCaptureStart,
     config: AudioCaptureConfig(
       maxUtteranceDuration: const Duration(seconds: 15),
       minUtteranceDuration: const Duration(milliseconds: 300),
@@ -479,91 +417,33 @@ PlatformAudioInputAdapter createAudioAdapter() {
 }
 ```
 
+> **Custom backend override:** If your host app already manages recording through another plugin (for example, `package:record`), implement `AudioInputBackend` and pass your custom instance into `PlatformAudioInputAdapter` instead of `MethodChannelAudioInputBackend`.
+
 ---
 
 ## 5. Encrypted Telemetry & Feedback Loop (`SqlCipherTelemetryStore`)
 
-Zero raw audio is persisted. Only PII-redacted correction deltas are stored in SQLCipher-encrypted SQLite with a 7-day TTL and deleted immediately after upload.
+Zero raw audio is persisted. Only PII-redacted correction deltas are stored in SQLCipher-encrypted SQLite (with a 7-day TTL and immediate deletion after upload) using the built-in `PlatformTelemetryKeyProvider` (`voice_assistant_flutter`) and optional `PlatformSqlCipherDatabase` (`voice_assistant_sqlcipher`):
 
 ```dart
-import 'dart:math';
-
 import 'package:voice_assistant_core/voice_assistant_core.dart';
 import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
-
-/// Replace FlutterSecureStorage calls with your chosen Keystore/Keychain plugin.
-class SecureKeyProvider implements TelemetryKeyProvider {
-  static const String _storageKey = 'voice_telemetry_sqlcipher_key';
-  String? _cached;
-
-  @override
-  Future<String> getOrCreateKey() async {
-    final existing = _cached; // e.g., await _secureStorage.read(key: _storageKey)
-    if (existing != null && existing.trim().isNotEmpty) {
-      return existing;
-    }
-    final rng = Random.secure();
-    final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
-    final generated = bytes
-        .map((int b) => b.toRadixString(16).padLeft(2, '0'))
-        .join();
-    // Persist with Android Keystore / iOS Keychain:
-    // await _secureStorage.write(key: _storageKey, value: generated);
-    _cached = generated;
-    return generated;
-  }
-}
-
-/// Replace database calls with sqflite_sqlcipher (or another SQLCipher driver).
-class SqlCipherDbAdapter implements EncryptedTelemetryDatabase {
-  @override
-  Future<void> open({
-    required String databasePath,
-    required String encryptionKey,
-  }) async {
-    // _db = await openDatabase(
-    //   databasePath,
-    //   password: encryptionKey,
-    //   version: 1,
-    // );
-  }
-
-  @override
-  Future<void> execute(
-    String sql, [
-    List<Object?> arguments = const <Object?>[],
-  ]) async {
-    // await _db.execute(sql, arguments);
-  }
-
-  @override
-  Future<List<Map<String, Object?>>> query(
-    String sql, [
-    List<Object?> arguments = const <Object?>[],
-  ]) async {
-    // final rows = await _db.rawQuery(sql, arguments);
-    // return rows.map((r) => Map<String, Object?>.from(r)).toList();
-    return const <Map<String, Object?>>[];
-  }
-
-  @override
-  Future<void> close() async {
-    // await _db.close();
-  }
-}
+import 'package:voice_assistant_sqlcipher/voice_assistant_sqlcipher.dart';
 
 SqlCipherTelemetryStore buildTelemetryStore({
   required String databasePath,
   required PiiRedactor piiRedactor,
 }) {
   return SqlCipherTelemetryStore(
-    database: SqlCipherDbAdapter(),
-    keyProvider: SecureKeyProvider(),
+    database: PlatformSqlCipherDatabase(),
+    keyProvider: PlatformTelemetryKeyProvider(),
     databasePath: databasePath,
     piiRedactor: piiRedactor,
   );
 }
 ```
+
+> **Custom storage override:** If you already ship another encrypted SQLite driver or secure-storage plugin, implement `EncryptedTelemetryDatabase` and `TelemetryKeyProvider` and inject them into `SqlCipherTelemetryStore`.
 
 ### Recording & Syncing Correction Deltas
 
@@ -704,7 +584,7 @@ class _HostVoiceShellState extends State<HostVoiceShell> {
       entityResolver: buildEntityResolver(const <CatalogEntry>[]),
       piiRedactor: redactor,
       telemetryStore: telemetryStore,
-      audioInputAdapter: createAudioAdapter(),
+      audioInputAdapter: await createAudioAdapter(),
       vadEngine: bundle.vadEngine,
       sttEngine: bundle.sttEngine,
       llmEngine: bundle.llmEngine,
@@ -765,36 +645,6 @@ class _HostVoiceShellState extends State<HostVoiceShell> {
       unawaited(bundle.dispose().whenComplete(() => store?.close()));
     }
     super.dispose();
-  }
-
-  /// Merges a user-selected entity candidate back into partialArgs for top-level
-  /// fields or simple array paths like `items[0].item_name`.
-  Map<String, Object?> _applyCandidate(
-    VoiceLowConfidence event,
-    EntityCandidate candidate,
-  ) {
-    final copy = jsonDecode(jsonEncode(event.partialArgs)) as Map<String, Object?>;
-    final segments = event.field.split('.');
-    Object? cursor = copy;
-    for (var i = 0; i < segments.length - 1; i++) {
-      final seg = segments[i];
-      final match = RegExp(r'^([^[]+)\[(\d+)\]$').firstMatch(seg);
-      if (match != null && cursor is Map<String, Object?>) {
-        final list = cursor[match.group(1)!];
-        final idx = int.parse(match.group(2)!);
-        if (list is List<Object?> && idx < list.length) {
-          cursor = list[idx];
-          continue;
-        }
-      }
-      if (cursor is Map<String, Object?>) {
-        cursor = cursor[seg];
-      }
-    }
-    if (cursor is Map<String, Object?>) {
-      cursor[segments.last] = candidate.id;
-    }
-    return copy;
   }
 
   @override
@@ -889,14 +739,11 @@ class _HostVoiceShellState extends State<HostVoiceShell> {
               return LowConfidenceQuickPickChips.fromEvent(
                 event: event,
                 onSelected: (EntityCandidate candidate) {
-                  setState(() {
-                    _resolvedDraft = VoiceActionDraft(
-                      tool: event.tool,
-                      args: _applyCandidate(event, candidate),
-                      rawTranscript: event.rawTranscript,
-                      latency: Duration.zero,
-                    );
-                  });
+                  // Applies candidate, resolves any remaining entity fields,
+                  // runs ActionValidator, and emits the next event.
+                  unawaited(
+                    controller.sdk.resolveLowConfidence(event, candidate),
+                  );
                 },
               );
             }
@@ -1033,7 +880,7 @@ final updater = OtaModelUpdater(
 );
 
 final result = await updater.applyUpdate(
-  sourceFilePath: downloadedFilePath,
+  sourceFile: File(downloadedFilePath),
   manifest: const OtaUpdateManifest(
     version: '1.1.0',
     sha256: '<64-char-hex-sha256>',

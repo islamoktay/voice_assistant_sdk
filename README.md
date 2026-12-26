@@ -7,7 +7,8 @@ Offline-first, Flutter-first embedded voice assistant SDK organized as a Dart 3.
 | Package | Description |
 | --- | --- |
 | [`packages/voice_assistant_core`](packages/voice_assistant_core) | Headless pure-Dart SDK: 3-stage pipeline orchestration, `SchemaGbnfCompiler` (with `maxItems`), `Tier1IntentRouter`, `TurkishSuffixStemmer`, `FuzzyCatalogEntityResolver`, `OtaModelUpdater`, `RollbackWatchdog`, and pluggable domain contracts. |
-| [`packages/voice_assistant_flutter`](packages/voice_assistant_flutter) | Optional Flutter UI & platform companion kit: `VoiceAssistantController`, drag-safe `PushToTalkButton`, HITL widgets (`GlanceAndTapDraftSheet`, `LowConfidenceQuickPickChips`, `VoiceRejectedRetryBar`), `PlatformAudioInputAdapter`, `PttHardwareTrigger`, and `SqlCipherTelemetryStore`. |
+| [`packages/voice_assistant_flutter`](packages/voice_assistant_flutter) | Optional Flutter UI & platform companion kit: `VoiceAssistantController`, drag-safe `PushToTalkButton`, HITL widgets (`GlanceAndTapDraftSheet`, `LowConfidenceQuickPickChips`, `VoiceRejectedRetryBar`), `PlatformAudioInputAdapter`, `MethodChannelAudioInputBackend`, `PttHardwareTrigger`, `WakeWordTrigger`, `AssetBundleModelProvider`, `SqlCipherTelemetryStore`, and `PlatformTelemetryKeyProvider`. |
+| [`packages/voice_assistant_sqlcipher`](packages/voice_assistant_sqlcipher) | Optional SQLCipher Flutter plugin implementing `EncryptedTelemetryDatabase` (`PlatformSqlCipherDatabase`) off the UI thread on Android and iOS. |
 | [`packages/voice_assistant_native`](packages/voice_assistant_native) | Flutter FFI plugin wrapping stock `llama.cpp`, `whisper.cpp`, and Silero VAD inside a shared background `Isolate` (`NativeEngineBundle`). |
 
 ## Documentation

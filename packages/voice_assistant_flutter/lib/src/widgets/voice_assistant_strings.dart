@@ -38,6 +38,7 @@ class VoiceAssistantStrings {
     required this.rejectedUnrecognized,
     required this.rejectedAudioInterrupted,
     required this.rejectedUtteranceTooShort,
+    this.rejectedPermissionDenied = 'Microphone permission is required',
     required this.rejectedFallback,
     required this.quickEditHint,
     required this.retryHint,
@@ -72,6 +73,7 @@ class VoiceAssistantStrings {
         rejectedUnrecognized = 'Could not understand speech',
         rejectedAudioInterrupted = 'Recording was interrupted',
         rejectedUtteranceTooShort = 'Recording was too short',
+        rejectedPermissionDenied = 'Microphone permission is required',
         rejectedFallback = 'Voice command not recognized',
         quickEditHint = 'Edit this command manually',
         retryHint = 'Record voice command again';
@@ -105,6 +107,7 @@ class VoiceAssistantStrings {
         rejectedUnrecognized = 'Konuşma anlaşılamadı',
         rejectedAudioInterrupted = 'Kayıt kesintiye uğradı',
         rejectedUtteranceTooShort = 'Kayıt çok kısaydı',
+        rejectedPermissionDenied = 'Mikrofon izni gerekli',
         rejectedFallback = 'Sesli komut algılanamadı',
         quickEditHint = 'Komutu elle düzenle',
         retryHint = 'Sesli komutu yeniden kaydet';
@@ -190,6 +193,9 @@ class VoiceAssistantStrings {
   /// Default heading for [VoiceRejectionReason.utteranceTooShort].
   final String rejectedUtteranceTooShort;
 
+  /// Default heading for [VoiceRejectionReason.permissionDenied].
+  final String rejectedPermissionDenied;
+
   /// Default heading when rejection reason is `null`.
   final String rejectedFallback;
 
@@ -206,6 +212,7 @@ class VoiceAssistantStrings {
         VoiceRejectionReason.unrecognized => rejectedUnrecognized,
         VoiceRejectionReason.audioInterrupted => rejectedAudioInterrupted,
         VoiceRejectionReason.utteranceTooShort => rejectedUtteranceTooShort,
+        VoiceRejectionReason.permissionDenied => rejectedPermissionDenied,
         null => rejectedFallback,
       };
 }

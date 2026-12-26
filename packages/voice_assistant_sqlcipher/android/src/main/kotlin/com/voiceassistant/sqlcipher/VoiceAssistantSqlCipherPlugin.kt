@@ -1,20 +1,29 @@
 package com.voiceassistant.sqlcipher
 
+import android.os.Handler
+import android.os.Looper
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.Executors
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 
 /**
  * Flutter plugin bridging Android SQLCipher encrypted SQLite operations for
  * [PlatformSqlCipherDatabase].
+ *
+ * All database operations (including PBKDF2 key derivation inside `open`) run
+ * on a dedicated single-thread executor so the Flutter UI thread is never
+ * blocked.
  */
 class VoiceAssistantSqlCipherPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
   companion object {
     const val CHANNEL_NAME = "voice_assistant_sqlcipher/db"
   }
 
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val dbExecutor = Executors.newSingleThreadExecutor()
   private lateinit var channel: MethodChannel
   private var database: SQLiteDatabase? = null
 
@@ -26,71 +35,90 @@ class VoiceAssistantSqlCipherPlugin : FlutterPlugin, MethodChannel.MethodCallHan
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     channel.setMethodCallHandler(null)
-    closeDatabase()
+    dbExecutor.execute { closeDatabase() }
+    dbExecutor.shutdown()
   }
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
-    try {
-      when (call.method) {
-        "open" -> {
-          val path = call.argument<String>("path")
-          val key = call.argument<String>("key")
-          if (path.isNullOrBlank() || key.isNullOrBlank()) {
-            result.error("INVALID_ARGS", "path and key are required.", null)
-            return
-          }
-          closeDatabase()
-          File(path).parentFile?.mkdirs()
-          database = SQLiteDatabase.openOrCreateDatabase(path, key, null, null)
-          result.success(null)
+    when (call.method) {
+      "open" -> {
+        val path = call.argument<String>("path")
+        val key = call.argument<String>("key")
+        if (path.isNullOrBlank() || key.isNullOrBlank()) {
+          result.error("INVALID_ARGS", "path and key are required.", null)
+          return
         }
-        "execute" -> {
-          val db = database ?: run {
-            result.error("NOT_OPEN", "Database is not open.", null)
-            return
+        dbExecutor.execute {
+          try {
+            closeDatabase()
+            File(path).parentFile?.mkdirs()
+            database = SQLiteDatabase.openOrCreateDatabase(path, key, null, null)
+            mainHandler.post { result.success(null) }
+          } catch (e: Exception) {
+            mainHandler.post { result.error("SQLCIPHER_ERROR", e.message, null) }
           }
-          val sql = call.argument<String>("sql") ?: ""
-          val args = call.argument<List<Any?>>("arguments") ?: emptyList()
-          db.execSQL(sql, args.toTypedArray())
-          result.success(null)
         }
-        "query" -> {
-          val db = database ?: run {
-            result.error("NOT_OPEN", "Database is not open.", null)
-            return
-          }
-          val sql = call.argument<String>("sql") ?: ""
-          val args = (call.argument<List<Any?>>("arguments") ?: emptyList())
-            .map { it?.toString() }
-            .toTypedArray()
-          val rows = mutableListOf<Map<String, Any?>>()
-          db.rawQuery(sql, args).use { cursor ->
-            val columns = cursor.columnNames
-            while (cursor.moveToNext()) {
-              val row = HashMap<String, Any?>(columns.size)
-              for (i in columns.indices) {
-                row[columns[i]] = when (cursor.getType(i)) {
-                  android.database.Cursor.FIELD_TYPE_NULL -> null
-                  android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
-                  android.database.Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
-                  android.database.Cursor.FIELD_TYPE_STRING -> cursor.getString(i)
-                  android.database.Cursor.FIELD_TYPE_BLOB -> cursor.getBlob(i)
-                  else -> cursor.getString(i)
-                }
-              }
-              rows.add(row)
-            }
-          }
-          result.success(rows)
-        }
-        "close" -> {
-          closeDatabase()
-          result.success(null)
-        }
-        else -> result.notImplemented()
       }
-    } catch (e: Exception) {
-      result.error("SQLCIPHER_ERROR", e.message, null)
+      "execute" -> {
+        val sql = call.argument<String>("sql") ?: ""
+        val args = call.argument<List<Any?>>("arguments") ?: emptyList()
+        dbExecutor.execute {
+          try {
+            val db = database ?: run {
+              mainHandler.post { result.error("NOT_OPEN", "Database is not open.", null) }
+              return@execute
+            }
+            db.execSQL(sql, args.toTypedArray())
+            mainHandler.post { result.success(null) }
+          } catch (e: Exception) {
+            mainHandler.post { result.error("SQLCIPHER_ERROR", e.message, null) }
+          }
+        }
+      }
+      "query" -> {
+        val sql = call.argument<String>("sql") ?: ""
+        val args = call.argument<List<Any?>>("arguments") ?: emptyList()
+        dbExecutor.execute {
+          try {
+            val db = database ?: run {
+              mainHandler.post { result.error("NOT_OPEN", "Database is not open.", null) }
+              return@execute
+            }
+            val rows = mutableListOf<Map<String, Any?>>()
+            db.rawQuery(sql, args.toTypedArray()).use { cursor ->
+              val columns = cursor.columnNames
+              while (cursor.moveToNext()) {
+                val row = HashMap<String, Any?>(columns.size)
+                for (i in columns.indices) {
+                  row[columns[i]] = when (cursor.getType(i)) {
+                    android.database.Cursor.FIELD_TYPE_NULL -> null
+                    android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
+                    android.database.Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
+                    android.database.Cursor.FIELD_TYPE_STRING -> cursor.getString(i)
+                    android.database.Cursor.FIELD_TYPE_BLOB -> cursor.getBlob(i)
+                    else -> cursor.getString(i)
+                  }
+                }
+                rows.add(row)
+              }
+            }
+            mainHandler.post { result.success(rows) }
+          } catch (e: Exception) {
+            mainHandler.post { result.error("SQLCIPHER_ERROR", e.message, null) }
+          }
+        }
+      }
+      "close" -> {
+        dbExecutor.execute {
+          try {
+            closeDatabase()
+            mainHandler.post { result.success(null) }
+          } catch (e: Exception) {
+            mainHandler.post { result.error("SQLCIPHER_ERROR", e.message, null) }
+          }
+        }
+      }
+      else -> result.notImplemented()
     }
   }
 

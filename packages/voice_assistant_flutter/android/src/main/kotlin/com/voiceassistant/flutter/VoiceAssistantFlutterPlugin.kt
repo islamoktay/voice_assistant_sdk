@@ -2,6 +2,7 @@ package com.voiceassistant.flutter
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
@@ -20,11 +21,15 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.view.KeyEvent
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.PluginRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -40,10 +45,15 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Flutter plugin bridging Android native audio capture, BT/BLE/wired routing,
- * OS audio-focus interruptions, hardware PTT key events, zero-OOM streaming
- * asset extraction, and Android Keystore-wrapped telemetry key management.
+ * OS audio-focus interruptions, hardware PTT key events, microphone permission
+ * requests, zero-OOM streaming asset extraction, and Android Keystore-wrapped
+ * telemetry key management.
  */
-class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
+class VoiceAssistantFlutterPlugin :
+  FlutterPlugin,
+  MethodChannel.MethodCallHandler,
+  ActivityAware,
+  PluginRegistry.RequestPermissionsResultListener {
   companion object {
     const val METHOD_CHANNEL = "voice_assistant_flutter/platform"
     const val ROUTES_CHANNEL = "voice_assistant_flutter/audio_routes"
@@ -51,6 +61,10 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
     const val FRAMES_CHANNEL = "voice_assistant_flutter/audio_frames"
     const val HARDWARE_PTT_CHANNEL = "voice_assistant_flutter/hardware_ptt"
 
+    /** Common Samsung Galaxy Tab Active5 Active Key scan/key code. */
+    const val SAMSUNG_ACTIVE_KEY_CODE = 1015
+
+    private const val PERMISSION_REQUEST_CODE = 41821
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
     private const val PREFS_NAME = "voice_assistant_telemetry_keystore"
     private const val DEFAULT_KEY_ALIAS = "voice_assistant_telemetry_key_v1"
@@ -67,7 +81,8 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
     var pttKeyCodes: Set<Int> = setOf(
       KeyEvent.KEYCODE_HEADSETHOOK,
       KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-      KeyEvent.KEYCODE_PUSH_TO_TALK,
+      KeyEvent.KEYCODE_STEM_PRIMARY,
+      SAMSUNG_ACTIVE_KEY_CODE,
     )
 
     /**
@@ -89,7 +104,8 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
       val source = when (event.keyCode) {
         KeyEvent.KEYCODE_HEADSETHOOK,
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "bluetooth_headset"
-        KeyEvent.KEYCODE_PUSH_TO_TALK -> "active_key"
+        KeyEvent.KEYCODE_STEM_PRIMARY,
+        SAMSUNG_ACTIVE_KEY_CODE -> "active_key"
         else -> "custom"
       }
       val payload = mapOf(
@@ -115,11 +131,17 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
   private lateinit var frameChannel: EventChannel
   private lateinit var hardwarePttChannel: EventChannel
 
+  private var activityBinding: ActivityPluginBinding? = null
+  private var currentActivity: Activity? = null
+  private var pendingPermissionResult: MethodChannel.Result? = null
+
   private var routeSink: EventChannel.EventSink? = null
   private var interruptionSink: EventChannel.EventSink? = null
   private var frameSink: EventChannel.EventSink? = null
+  private var ownsHardwarePttSink = false
 
   private val ioExecutor = Executors.newSingleThreadExecutor()
+  private val recordingLock = Any()
   private var recordingThread: Thread? = null
   private var streamingThread: Thread? = null
   private val isRecording = AtomicBoolean(false)
@@ -129,6 +151,7 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
   private var activeAgc: AutomaticGainControl? = null
   private var recordedPcmBytes: ByteArrayOutputStream? = null
   private var audioFocusRequest: AudioFocusRequest? = null
+  private var previousAudioMode: Int? = null
 
   private val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
     when (focusChange) {
@@ -167,7 +190,11 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
 
       override fun onCancel(arguments: Any?) {
         routeSink = null
-        audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        try {
+          audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        } catch (_: Exception) {
+          // Ignore if never registered.
+        }
       }
     })
 
@@ -198,10 +225,14 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
     hardwarePttChannel.setStreamHandler(object : EventChannel.StreamHandler {
       override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         hardwarePttSink = events
+        ownsHardwarePttSink = true
       }
 
       override fun onCancel(arguments: Any?) {
-        hardwarePttSink = null
+        if (ownsHardwarePttSink) {
+          hardwarePttSink = null
+          ownsHardwarePttSink = false
+        }
       }
     })
   }
@@ -212,15 +243,75 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
     interruptionChannel.setStreamHandler(null)
     frameChannel.setStreamHandler(null)
     hardwarePttChannel.setStreamHandler(null)
+    if (ownsHardwarePttSink) {
+      hardwarePttSink = null
+      ownsHardwarePttSink = false
+    }
     abortRecording()
     stopFrameStream()
+    restoreAudioModeAndRouting()
     try {
       audioManager.unregisterAudioDeviceCallback(deviceCallback)
     } catch (_: Exception) {
       // Ignore if never registered.
     }
+    pendingPermissionResult = null
     ioExecutor.shutdownNow()
   }
+
+  // ---------------------------------------------------------------------------
+  // ActivityAware & Runtime Permissions
+  // ---------------------------------------------------------------------------
+
+  override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+    activityBinding = binding
+    currentActivity = binding.activity
+    binding.addRequestPermissionsResultListener(this)
+  }
+
+  override fun onDetachedFromActivityForConfigChanges() {
+    activityBinding?.removeRequestPermissionsResultListener(this)
+    activityBinding = null
+    currentActivity = null
+  }
+
+  override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
+    onAttachedToActivity(binding)
+  }
+
+  override fun onDetachedFromActivity() {
+    activityBinding?.removeRequestPermissionsResultListener(this)
+    activityBinding = null
+    currentActivity = null
+  }
+
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray,
+  ): Boolean {
+    if (requestCode != PERMISSION_REQUEST_CODE) {
+      return false
+    }
+    val pending = pendingPermissionResult ?: return false
+    pendingPermissionResult = null
+
+    val recordIndex = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
+    val granted = if (recordIndex >= 0 && recordIndex < grantResults.size) {
+      grantResults[recordIndex] == PackageManager.PERMISSION_GRANTED
+    } else {
+      ContextCompat.checkSelfPermission(
+        appContext,
+        Manifest.permission.RECORD_AUDIO,
+      ) == PackageManager.PERMISSION_GRANTED
+    }
+    pending.success(if (granted) "granted" else "denied")
+    return true
+  }
+
+  // ---------------------------------------------------------------------------
+  // MethodChannel Handler
+  // ---------------------------------------------------------------------------
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     when (call.method) {
@@ -230,6 +321,10 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
           Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
         result.success(if (granted) "granted" else "denied")
+      }
+      "requestMicrophonePermission" -> {
+        val includeBluetoothConnect = call.argument<Boolean>("includeBluetoothConnect") ?: false
+        requestMicrophonePermission(includeBluetoothConnect, result)
       }
       "getAvailableRoutes" -> result.success(queryAvailableRoutes())
       "selectInputRoute" -> {
@@ -248,10 +343,17 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
           result.error("RECORD_START_FAILED", e.message, null)
         }
       }
-      "stopRecording" -> result.success(stopRecording())
+      "stopRecording" -> {
+        ioExecutor.execute {
+          val pcmBytes = stopRecording()
+          mainHandler.post { result.success(pcmBytes) }
+        }
+      }
       "abortRecording" -> {
-        abortRecording()
-        result.success(null)
+        ioExecutor.execute {
+          abortRecording()
+          mainHandler.post { result.success(null) }
+        }
       }
       "startFrameStream" -> {
         val sampleRateHz = call.argument<Int>("sampleRateHz") ?: 16000
@@ -301,90 +403,157 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
     }
   }
 
-  @SuppressLint("MissingPermission")
-  private fun startRecording(sampleRateHz: Int, enableAgc: Boolean, route: String) {
-    if (isRecording.get()) {
-      return
-    }
+  private fun requestMicrophonePermission(
+    includeBluetoothConnect: Boolean,
+    result: MethodChannel.Result,
+  ) {
+    val permissions = mutableListOf<String>()
     if (ContextCompat.checkSelfPermission(
         appContext,
         Manifest.permission.RECORD_AUDIO,
       ) != PackageManager.PERMISSION_GRANTED
     ) {
-      throw SecurityException("RECORD_AUDIO permission is not granted.")
+      permissions.add(Manifest.permission.RECORD_AUDIO)
+    }
+    if (includeBluetoothConnect &&
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+      ContextCompat.checkSelfPermission(
+        appContext,
+        Manifest.permission.BLUETOOTH_CONNECT,
+      ) != PackageManager.PERMISSION_GRANTED
+    ) {
+      permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
     }
 
-    requestAudioFocus()
-    applyInputRoute(route)
-
-    val minBuffer = AudioRecord.getMinBufferSize(
-      sampleRateHz,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT,
-    )
-    val bufferSize = maxOf(minBuffer * 2, sampleRateHz)
-    val recorder = AudioRecord(
-      MediaRecorder.AudioSource.VOICE_RECOGNITION,
-      sampleRateHz,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT,
-      bufferSize,
-    )
-    if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-      recorder.release()
-      abandonAudioFocus()
-      throw IllegalStateException("AudioRecord failed to initialize.")
+    if (permissions.isEmpty()) {
+      result.success("granted")
+      return
     }
 
-    if (enableAgc && AutomaticGainControl.isAvailable()) {
-      activeAgc = AutomaticGainControl.create(recorder.audioSessionId)?.apply {
-        enabled = true
+    val activity = currentActivity
+    if (activity == null) {
+      result.success("denied")
+      return
+    }
+    if (pendingPermissionResult != null) {
+      result.error(
+        "PERMISSION_REQUEST_IN_PROGRESS",
+        "Another microphone permission request is already in progress.",
+        null,
+      )
+      return
+    }
+
+    pendingPermissionResult = result
+    ActivityCompat.requestPermissions(
+      activity,
+      permissions.toTypedArray(),
+      PERMISSION_REQUEST_CODE,
+    )
+  }
+
+  // ---------------------------------------------------------------------------
+  // Audio Capture & Routing
+  // ---------------------------------------------------------------------------
+
+  @SuppressLint("MissingPermission")
+  private fun startRecording(sampleRateHz: Int, enableAgc: Boolean, route: String) {
+    synchronized(recordingLock) {
+      if (isRecording.get()) {
+        return
       }
-    }
+      if (ContextCompat.checkSelfPermission(
+          appContext,
+          Manifest.permission.RECORD_AUDIO,
+        ) != PackageManager.PERMISSION_GRANTED
+      ) {
+        throw SecurityException("RECORD_AUDIO permission is not granted.")
+      }
 
-    val output = ByteArrayOutputStream(bufferSize * 4)
-    recordedPcmBytes = output
-    activeRecorder = recorder
-    isRecording.set(true)
-    recorder.startRecording()
+      requestAudioFocus()
+      applyInputRoute(route)
 
-    recordingThread = Thread({
-      val chunk = ByteArray(2048)
-      while (isRecording.get()) {
-        val read = recorder.read(chunk, 0, chunk.size)
-        if (read > 0) {
-          synchronized(output) {
-            output.write(chunk, 0, read)
-          }
-        } else if (read < 0) {
-          emitInterruption("systemError", "AudioRecord read error: $read")
-          break
+      val minBuffer = AudioRecord.getMinBufferSize(
+        sampleRateHz,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+      )
+      val bufferSize = maxOf(minBuffer * 2, sampleRateHz)
+      val recorder = AudioRecord(
+        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        sampleRateHz,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        bufferSize,
+      )
+      if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+        recorder.release()
+        abandonAudioFocus()
+        restoreAudioModeAndRouting()
+        throw IllegalStateException("AudioRecord failed to initialize.")
+      }
+
+      if (enableAgc && AutomaticGainControl.isAvailable()) {
+        activeAgc = AutomaticGainControl.create(recorder.audioSessionId)?.apply {
+          enabled = true
         }
       }
-    }, "va_ptt_record").apply { start() }
+
+      val output = ByteArrayOutputStream(bufferSize * 4)
+      recordedPcmBytes = output
+      activeRecorder = recorder
+      isRecording.set(true)
+      recorder.startRecording()
+
+      recordingThread = Thread({
+        val chunk = ByteArray(2048)
+        while (isRecording.get()) {
+          val read = recorder.read(chunk, 0, chunk.size)
+          if (read > 0) {
+            synchronized(output) {
+              output.write(chunk, 0, read)
+            }
+          } else if (read < 0) {
+            emitInterruption("systemError", "AudioRecord read error: $read")
+            break
+          }
+        }
+      }, "va_ptt_record").apply { start() }
+    }
   }
 
   private fun stopRecording(): ByteArray {
-    if (!isRecording.compareAndSet(true, false)) {
-      return ByteArray(0)
+    val thread: Thread?
+    val recorder: AudioRecord?
+    val agc: AutomaticGainControl?
+    val output: ByteArrayOutputStream?
+    synchronized(recordingLock) {
+      if (!isRecording.compareAndSet(true, false)) {
+        return ByteArray(0)
+      }
+      thread = recordingThread
+      recordingThread = null
+      recorder = activeRecorder
+      activeRecorder = null
+      agc = activeAgc
+      activeAgc = null
+      output = recordedPcmBytes
+      recordedPcmBytes = null
     }
+
     try {
-      activeRecorder?.stop()
+      recorder?.stop()
     } catch (_: Exception) {
     }
     try {
-      recordingThread?.join(500)
+      thread?.join(500)
     } catch (_: InterruptedException) {
     }
-    recordingThread = null
-    activeAgc?.release()
-    activeAgc = null
-    activeRecorder?.release()
-    activeRecorder = null
+    agc?.release()
+    recorder?.release()
     abandonAudioFocus()
+    restoreAudioModeAndRouting()
 
-    val output = recordedPcmBytes
-    recordedPcmBytes = null
     return if (output != null) {
       synchronized(output) { output.toByteArray() }
     } else {
@@ -393,28 +562,38 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
   }
 
   private fun abortRecording() {
-    isRecording.set(false)
+    val thread: Thread?
+    val recorder: AudioRecord?
+    val agc: AutomaticGainControl?
+    synchronized(recordingLock) {
+      isRecording.set(false)
+      thread = recordingThread
+      recordingThread = null
+      recorder = activeRecorder
+      activeRecorder = null
+      agc = activeAgc
+      activeAgc = null
+      recordedPcmBytes = null
+    }
+
     try {
-      activeRecorder?.stop()
+      recorder?.stop()
     } catch (_: Exception) {
     }
     try {
-      recordingThread?.join(300)
+      thread?.join(300)
     } catch (_: InterruptedException) {
     }
-    recordingThread = null
-    activeAgc?.release()
-    activeAgc = null
-    activeRecorder?.release()
-    activeRecorder = null
-    recordedPcmBytes = null
+    agc?.release()
+    recorder?.release()
     abandonAudioFocus()
+    restoreAudioModeAndRouting()
   }
 
   @SuppressLint("MissingPermission")
   private fun startFrameStream(sampleRateHz: Int): Int {
     if (isStreaming.get()) {
-      return sampleRateHz
+      return activeStreamRecorder?.sampleRate ?: sampleRateHz
     }
     if (ContextCompat.checkSelfPermission(
         appContext,
@@ -486,12 +665,18 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
     val routes = LinkedHashSet<String>()
     val devices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
     for (device in devices) {
-      when (device.type) {
-        AudioDeviceInfo.TYPE_BLE_HEADSET -> routes.add("bluetoothLeHeadset")
-        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> routes.add("bluetoothHeadset")
-        AudioDeviceInfo.TYPE_WIRED_HEADSET,
-        AudioDeviceInfo.TYPE_USB_HEADSET -> routes.add("wiredHeadset")
-        AudioDeviceInfo.TYPE_BUILTIN_MIC -> routes.add("builtInMic")
+      val type = device.type
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        type == AudioDeviceInfo.TYPE_BLE_HEADSET
+      ) {
+        routes.add("bluetoothLeHeadset")
+      } else {
+        when (type) {
+          AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> routes.add("bluetoothHeadset")
+          AudioDeviceInfo.TYPE_WIRED_HEADSET,
+          AudioDeviceInfo.TYPE_USB_HEADSET -> routes.add("wiredHeadset")
+          AudioDeviceInfo.TYPE_BUILTIN_MIC -> routes.add("builtInMic")
+        }
       }
     }
     if (routes.isEmpty()) {
@@ -502,15 +687,26 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
 
   @Suppress("DEPRECATION")
   private fun applyInputRoute(route: String) {
+    val isBluetooth = route == "bluetoothHeadset" || route == "bluetoothLeHeadset"
+    if (isBluetooth && previousAudioMode == null) {
+      previousAudioMode = audioManager.mode
+      audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    }
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      val desiredType = when (route) {
-        "bluetoothLeHeadset" -> AudioDeviceInfo.TYPE_BLE_HEADSET
-        "bluetoothHeadset" -> AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-        "wiredHeadset" -> AudioDeviceInfo.TYPE_WIRED_HEADSET
-        else -> AudioDeviceInfo.TYPE_BUILTIN_MIC
+      val target = when (route) {
+        "bluetoothLeHeadset" -> audioManager.availableCommunicationDevices
+          .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+        "bluetoothHeadset" -> audioManager.availableCommunicationDevices
+          .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        "wiredHeadset" -> audioManager.availableCommunicationDevices
+          .firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+              it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+          }
+        else -> audioManager.availableCommunicationDevices
+          .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
       }
-      val target = audioManager.availableCommunicationDevices
-        .firstOrNull { it.type == desiredType }
       if (target != null) {
         audioManager.setCommunicationDevice(target)
       } else if (route == "builtInMic") {
@@ -527,6 +723,23 @@ class VoiceAssistantFlutterPlugin : FlutterPlugin, MethodChannel.MethodCallHandl
           audioManager.isBluetoothScoOn = false
         }
       }
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun restoreAudioModeAndRouting() {
+    val savedMode = previousAudioMode ?: return
+    previousAudioMode = null
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        audioManager.clearCommunicationDevice()
+      } else {
+        audioManager.stopBluetoothSco()
+        audioManager.isBluetoothScoOn = false
+      }
+      audioManager.mode = savedMode
+    } catch (_: Exception) {
+      // Best-effort restoration.
     }
   }
 

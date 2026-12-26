@@ -271,6 +271,34 @@ class WakeWordTrigger extends ChangeNotifier {
     _setState(WakeWordTriggerState.paused);
   }
 
+  /// Idempotently pauses wake-word scanning and awaits microphone stream
+  /// release before manual PTT opens the recorder.
+  ///
+  /// Pass `wakeTrigger.releaseForPtt` as
+  /// `PlatformAudioInputAdapter.beforeCaptureStart` to guarantee serialized
+  /// microphone handoff with zero contention.
+  Future<void> releaseForPtt() async {
+    if (_disposed || !_running || _micReleasedForPtt) {
+      return;
+    }
+    _micReleasedForPtt = true;
+    _frameQueue.clear();
+    _resetCaptureBuffer();
+    engine.reset();
+    _setState(WakeWordTriggerState.paused);
+
+    final sub = _frameSub;
+    _frameSub = null;
+    await sub?.cancel();
+    await audioSource.stopFrameStream();
+    emitVoiceLog(
+      logger,
+      level: VoiceLogLevel.debug,
+      component: 'WakeWordTrigger',
+      message: 'Released wake-word mic stream before PTT capture',
+    );
+  }
+
   /// Resumes wake-word scanning after a prior [pause].
   void resume() {
     if (_disposed || !_running) {
@@ -320,20 +348,8 @@ class WakeWordTrigger extends ChangeNotifier {
       if (releaseMicOnPtt &&
           sdkState == VoiceSessionState.listening &&
           !_micReleasedForPtt) {
-        _micReleasedForPtt = true;
-        final sub = _frameSub;
-        _frameSub = null;
-        unawaited(sub?.cancel());
         unawaited(
-          audioSource
-              .stopFrameStream()
-              .catchError((Object _, StackTrace __) {}),
-        );
-        emitVoiceLog(
-          logger,
-          level: VoiceLogLevel.debug,
-          component: 'WakeWordTrigger',
-          message: 'Released wake-word mic stream for manual PTT',
+          releaseForPtt().catchError((Object _, StackTrace __) {}),
         );
       }
       return;

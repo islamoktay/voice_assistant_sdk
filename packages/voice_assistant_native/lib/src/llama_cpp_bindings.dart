@@ -594,12 +594,22 @@ typedef _MunmapDart = int Function(Pointer<Void>, int);
 typedef _VaRuntimePageSizeNative = Int64 Function();
 typedef _VaRuntimePageSizeDart = int Function();
 
+typedef _VaAbiSizeNative = Size Function();
+typedef _VaAbiSizeDart = int Function();
+
 /// Pure-POSIX helper for runtime page-size checks (Android 15+ 16 KB
-/// page-size validation via `va_runtime_page_size` from `page_size_check.c`)
-/// and `madvise(MADV_WILLNEED)` model pre-warming.
+/// page-size validation via `va_runtime_page_size` from `page_size_check.c`),
+/// C-ABI struct-size verification, and `madvise(MADV_WILLNEED)` model
+/// pre-warming.
 class PosixPageCacheHelper {
   /// Creates a [PosixPageCacheHelper].
   const PosixPageCacheHelper();
+
+  /// Pinned upstream `llama.cpp` release matching the mirrored Dart FFI structs.
+  static const String pinnedLlamaRef = 'v1.2.0';
+
+  /// Pinned upstream `whisper.cpp` release matching the mirrored Dart FFI structs.
+  static const String pinnedWhisperRef = 'v1.9.6';
 
   static const int _oRdOnly = 0;
   static const int _protRead = 1;
@@ -622,14 +632,11 @@ class PosixPageCacheHelper {
     return null;
   }
 
-  static int? _queryNativePageSizeHelper() {
+  static DynamicLibrary? _openPageSizeHelperLib() {
     try {
       final process = DynamicLibrary.process();
       if (process.providesSymbol('va_runtime_page_size')) {
-        final fn = process.lookupFunction<_VaRuntimePageSizeNative,
-            _VaRuntimePageSizeDart>('va_runtime_page_size');
-        final value = fn();
-        return value > 0 ? value : null;
+        return process;
       }
     } catch (_) {
       // Fall through to shared helper library lookup on Android.
@@ -646,17 +653,93 @@ class PosixPageCacheHelper {
       }
       final lib = _pageSizeLib;
       if (lib != null && lib.providesSymbol('va_runtime_page_size')) {
-        try {
-          final fn = lib.lookupFunction<_VaRuntimePageSizeNative,
-              _VaRuntimePageSizeDart>('va_runtime_page_size');
-          final value = fn();
-          return value > 0 ? value : null;
-        } catch (_) {
-          return null;
-        }
+        return lib;
       }
     }
     return null;
+  }
+
+  static int? _queryNativePageSizeHelper() {
+    final lib = _openPageSizeHelperLib();
+    if (lib == null || !lib.providesSymbol('va_runtime_page_size')) {
+      return null;
+    }
+    try {
+      final fn =
+          lib.lookupFunction<_VaRuntimePageSizeNative, _VaRuntimePageSizeDart>(
+              'va_runtime_page_size');
+      final value = fn();
+      return value > 0 ? value : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static int? _queryAbiSizeSymbol(String symbolName) {
+    final lib = _openPageSizeHelperLib();
+    if (lib == null || !lib.providesSymbol(symbolName)) {
+      return null;
+    }
+    try {
+      final fn = lib.lookupFunction<_VaAbiSizeNative, _VaAbiSizeDart>(
+        symbolName,
+      );
+      final value = fn();
+      return value > 0 ? value : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Queries `va_llama_model_params_size()` when compiled with
+  /// `VA_CHECK_LLAMA_ABI`, returning `null` if unavailable or `0`.
+  int? nativeLlamaModelParamsSize() =>
+      _queryAbiSizeSymbol('va_llama_model_params_size');
+
+  /// Queries `va_llama_context_params_size()` when compiled with
+  /// `VA_CHECK_LLAMA_ABI`, returning `null` if unavailable or `0`.
+  int? nativeLlamaContextParamsSize() =>
+      _queryAbiSizeSymbol('va_llama_context_params_size');
+
+  /// Queries `va_whisper_full_params_size()` when compiled with
+  /// `VA_CHECK_WHISPER_ABI`, returning `null` if unavailable or `0`.
+  int? nativeWhisperFullParamsSize() =>
+      _queryAbiSizeSymbol('va_whisper_full_params_size');
+
+  /// Asserts that mirrored Dart `llama.cpp` parameter structs match the C ABI
+  /// sizes reported by `page_size_check.c` (when compiled with
+  /// `VA_CHECK_LLAMA_ABI`).
+  ///
+  /// Throws [NativeEngineException] with [NativeEngineErrorCode.modelLoadFailed]
+  /// if a non-zero native size differs from the Dart struct size.
+  void verifyLlamaAbi({
+    int? nativeModelParamsSize,
+    int? nativeContextParamsSize,
+  }) {
+    final modelSize = nativeModelParamsSize ?? nativeLlamaModelParamsSize();
+    final dartModelSize = sizeOf<LlamaModelParams>();
+    if (modelSize != null && modelSize > 0 && modelSize != dartModelSize) {
+      throw NativeEngineException(
+        code: NativeEngineErrorCode.modelLoadFailed,
+        message: 'llama.cpp C-ABI mismatch for llama_model_params: '
+            'native=$modelSize bytes, dart=$dartModelSize bytes. '
+            'Rebuild against pinned llama.cpp $pinnedLlamaRef.',
+      );
+    }
+
+    final contextSize =
+        nativeContextParamsSize ?? nativeLlamaContextParamsSize();
+    final dartContextSize = sizeOf<LlamaContextParams>();
+    if (contextSize != null &&
+        contextSize > 0 &&
+        contextSize != dartContextSize) {
+      throw NativeEngineException(
+        code: NativeEngineErrorCode.modelLoadFailed,
+        message: 'llama.cpp C-ABI mismatch for llama_context_params: '
+            'native=$contextSize bytes, dart=$dartContextSize bytes. '
+            'Rebuild against pinned llama.cpp $pinnedLlamaRef.',
+      );
+    }
   }
 
   /// Queries `va_runtime_page_size()` (Android/iOS) or `sysconf(_SC_PAGESIZE)`
@@ -787,6 +870,7 @@ class LlamaCppNativeDriver implements NativeLlmDriver {
     DynamicLibrary library, {
     PosixPageCacheHelper pageCacheHelper = const PosixPageCacheHelper(),
   }) : _pageCacheHelper = pageCacheHelper {
+    _pageCacheHelper.verifyLlamaAbi();
     try {
       _backendInit = library.lookupFunction<_LlamaBackendInitNative,
           _LlamaBackendInitDart>('llama_backend_init');

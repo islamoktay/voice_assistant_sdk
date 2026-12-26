@@ -43,4 +43,5 @@ export 'src/stt_native_engine.dart'
         convertPcm16ToFloat32,
         createWhisperCppSttDriver,
         normalizeSttLanguage,
+        verifyWhisperAbi,
         whisperExpectedSampleRateHz;

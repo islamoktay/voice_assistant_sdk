@@ -6,8 +6,9 @@ import MediaPlayer
 import Security
 
 /// Flutter plugin bridging iOS AVAudioEngine 16 kHz PCM capture,
-/// AVAudioSession BT/wired routing and interruption notifications, headset PTT
-/// events, zero-OOM streaming asset extraction, and Keychain encryption keys.
+/// AVAudioSession BT/BLE/wired routing and interruption notifications, headset
+/// PTT toggle events, microphone permission requests, zero-OOM streaming asset
+/// extraction, and Keychain encryption keys.
 public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   private static let methodChannelName = "voice_assistant_flutter/platform"
   private static let routesChannelName = "voice_assistant_flutter/audio_routes"
@@ -21,18 +22,31 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   private let ioQueue = DispatchQueue(label: "com.voiceassistant.flutter.io")
   private let audioEngine = AVAudioEngine()
   private var pcmBuffer = Data()
-  private let pcmLock = NSLock()
+  private let audioLock = NSLock()
   private var isRecording = false
   private var isStreaming = false
+  private var tapInstalled = false
   private var routeSink: FlutterEventSink?
   private var interruptionSink: FlutterEventSink?
   private var frameSink: FlutterEventSink?
   private var hardwarePttSink: FlutterEventSink?
   private var observersRegistered = false
+  private var remoteCommandTarget: Any?
+  private var remotePttActive = false
 
   init(registrar: FlutterPluginRegistrar) {
     self.registrar = registrar
     super.init()
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+    removeRemotePttCommands()
+    audioLock.lock()
+    isRecording = false
+    isStreaming = false
+    audioLock.unlock()
+    teardownAudioTapIfIdle()
   }
 
   public static func register(with registrar: FlutterPluginRegistrar) {
@@ -97,6 +111,7 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       },
       onCancel: {
         instance.hardwarePttSink = nil
+        instance.removeRemotePttCommands()
       }
     ))
   }
@@ -109,6 +124,12 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       case .granted: result("granted")
       case .denied: result("denied")
       default: result("unknown")
+      }
+    case "requestMicrophonePermission":
+      AVAudioSession.sharedInstance().requestRecordPermission { granted in
+        DispatchQueue.main.async {
+          result(granted ? "granted" : "denied")
+        }
       }
     case "getAvailableRoutes":
       result(queryAvailableRoutes())
@@ -130,10 +151,9 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       abortRecording()
       result(nil)
     case "startFrameStream":
-      let sampleRateHz = args?["sampleRateHz"] as? Int ?? 16000
       do {
         try startFrameStream()
-        result(sampleRateHz)
+        result(Int(Self.targetSampleRate))
       } catch {
         result(FlutterError(code: "FRAME_STREAM_FAILED", message: error.localizedDescription, details: nil))
       }
@@ -184,14 +204,14 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     try session.setActive(true)
   }
 
-  private func startRecording(route: String) throws {
-    if isRecording { return }
+  /// Installs a single shared bus-0 tap that feeds both PTT recording and
+  /// wake-word frame streaming so concurrent stop/start calls never clobber
+  /// each other's audio tap.
+  private func ensureAudioTapInstalled() throws {
+    if tapInstalled {
+      return
+    }
     try configureAudioSession()
-    applyInputRoute(route)
-
-    pcmLock.lock()
-    pcmBuffer.removeAll(keepingCapacity: true)
-    pcmLock.unlock()
 
     let inputNode = audioEngine.inputNode
     let inputFormat = inputNode.outputFormat(forBus: 0)
@@ -201,68 +221,38 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
       channels: 1,
       interleaved: true
     ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-      throw NSError(domain: "VoiceAssistant", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to configure PCM16 converter."])
+      throw NSError(
+        domain: "VoiceAssistant",
+        code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "Failed to configure PCM16 converter."]
+      )
     }
 
     inputNode.removeTap(onBus: 0)
     inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
-      guard let self = self, self.isRecording else { return }
-      if let data = Self.convertToPcm16Data(buffer: buffer, converter: converter, targetFormat: targetFormat) {
-        self.pcmLock.lock()
-        self.pcmBuffer.append(data)
-        self.pcmLock.unlock()
+      guard let self = self else { return }
+      self.audioLock.lock()
+      let shouldRecord = self.isRecording
+      let shouldStream = self.isStreaming
+      self.audioLock.unlock()
+
+      if !shouldRecord && !shouldStream { return }
+      guard let data = Self.convertToPcm16Data(
+        buffer: buffer,
+        converter: converter,
+        targetFormat: targetFormat
+      ) else {
+        return
       }
-    }
 
-    audioEngine.prepare()
-    try audioEngine.start()
-    isRecording = true
-  }
-
-  private func stopRecording() -> Data {
-    guard isRecording else { return Data() }
-    isRecording = false
-    audioEngine.inputNode.removeTap(onBus: 0)
-    if !isStreaming {
-      audioEngine.stop()
-    }
-    pcmLock.lock()
-    let data = pcmBuffer
-    pcmBuffer.removeAll(keepingCapacity: false)
-    pcmLock.unlock()
-    return data
-  }
-
-  private func abortRecording() {
-    isRecording = false
-    audioEngine.inputNode.removeTap(onBus: 0)
-    if !isStreaming {
-      audioEngine.stop()
-    }
-    pcmLock.lock()
-    pcmBuffer.removeAll(keepingCapacity: false)
-    pcmLock.unlock()
-  }
-
-  private func startFrameStream() throws {
-    if isStreaming { return }
-    try configureAudioSession()
-
-    let inputNode = audioEngine.inputNode
-    let inputFormat = inputNode.outputFormat(forBus: 0)
-    guard let targetFormat = AVAudioFormat(
-      commonFormat: .pcmFormatInt16,
-      sampleRate: Self.targetSampleRate,
-      channels: 1,
-      interleaved: true
-    ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-      throw NSError(domain: "VoiceAssistant", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to configure wake-word PCM16 converter."])
-    }
-
-    inputNode.removeTap(onBus: 0)
-    inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-      guard let self = self, self.isStreaming else { return }
-      if let data = Self.convertToPcm16Data(buffer: buffer, converter: converter, targetFormat: targetFormat) {
+      if shouldRecord {
+        self.audioLock.lock()
+        if self.isRecording {
+          self.pcmBuffer.append(data)
+        }
+        self.audioLock.unlock()
+      }
+      if shouldStream {
         DispatchQueue.main.async {
           self.frameSink?(FlutterStandardTypedData(bytes: data))
         }
@@ -271,16 +261,93 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
 
     audioEngine.prepare()
     try audioEngine.start()
+    tapInstalled = true
+  }
+
+  private func teardownAudioTapIfIdle() {
+    audioLock.lock()
+    let stillActive = isRecording || isStreaming
+    audioLock.unlock()
+    if stillActive {
+      return
+    }
+    if tapInstalled {
+      audioEngine.inputNode.removeTap(onBus: 0)
+      audioEngine.stop()
+      tapInstalled = false
+      try? AVAudioSession.sharedInstance().setActive(
+        false,
+        options: .notifyOthersOnDeactivation
+      )
+    }
+  }
+
+  private func startRecording(route: String) throws {
+    audioLock.lock()
+    if isRecording {
+      audioLock.unlock()
+      return
+    }
+    pcmBuffer.removeAll(keepingCapacity: true)
+    audioLock.unlock()
+
+    try ensureAudioTapInstalled()
+    applyInputRoute(route)
+
+    audioLock.lock()
+    isRecording = true
+    audioLock.unlock()
+  }
+
+  private func stopRecording() -> Data {
+    audioLock.lock()
+    guard isRecording else {
+      audioLock.unlock()
+      return Data()
+    }
+    isRecording = false
+    let data = pcmBuffer
+    pcmBuffer.removeAll(keepingCapacity: false)
+    audioLock.unlock()
+
+    teardownAudioTapIfIdle()
+    return data
+  }
+
+  private func abortRecording() {
+    audioLock.lock()
+    isRecording = false
+    pcmBuffer.removeAll(keepingCapacity: false)
+    audioLock.unlock()
+
+    teardownAudioTapIfIdle()
+  }
+
+  private func startFrameStream() throws {
+    audioLock.lock()
+    if isStreaming {
+      audioLock.unlock()
+      return
+    }
+    audioLock.unlock()
+
+    try ensureAudioTapInstalled()
+
+    audioLock.lock()
     isStreaming = true
+    audioLock.unlock()
   }
 
   private func stopFrameStream() {
-    guard isStreaming else { return }
-    isStreaming = false
-    audioEngine.inputNode.removeTap(onBus: 0)
-    if !isRecording {
-      audioEngine.stop()
+    audioLock.lock()
+    guard isStreaming else {
+      audioLock.unlock()
+      return
     }
+    isStreaming = false
+    audioLock.unlock()
+
+    teardownAudioTapIfIdle()
   }
 
   private static func convertToPcm16Data(
@@ -316,7 +383,9 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     let inputs = AVAudioSession.sharedInstance().availableInputs ?? []
     for input in inputs {
       switch input.portType {
-      case .bluetoothHFP, .bluetoothLE:
+      case .bluetoothLE:
+        if !routes.contains("bluetoothLeHeadset") { routes.append("bluetoothLeHeadset") }
+      case .bluetoothHFP:
         if !routes.contains("bluetoothHeadset") { routes.append("bluetoothHeadset") }
       case .headsetMic, .usbAudio:
         if !routes.contains("wiredHeadset") { routes.append("wiredHeadset") }
@@ -337,8 +406,12 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
     let inputs = session.availableInputs ?? []
     let target: AVAudioSessionPortDescription?
     switch route {
-    case "bluetoothLeHeadset", "bluetoothHeadset":
-      target = inputs.first { $0.portType == .bluetoothLE || $0.portType == .bluetoothHFP }
+    case "bluetoothLeHeadset":
+      target = inputs.first { $0.portType == .bluetoothLE }
+        ?? inputs.first { $0.portType == .bluetoothHFP }
+    case "bluetoothHeadset":
+      target = inputs.first { $0.portType == .bluetoothHFP }
+        ?? inputs.first { $0.portType == .bluetoothLE }
     case "wiredHeadset":
       target = inputs.first { $0.portType == .headsetMic || $0.portType == .usbAudio }
     default:
@@ -393,13 +466,23 @@ public class VoiceAssistantFlutterPlugin: NSObject, FlutterPlugin {
   }
 
   private func configureRemotePttCommands() {
+    removeRemotePttCommands()
     let commandCenter = MPRemoteCommandCenter.shared()
     commandCenter.togglePlayPauseCommand.isEnabled = true
-    commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
-      self?.emitHeadsetPttEvent(type: "press")
-      self?.emitHeadsetPttEvent(type: "release")
+    remotePttActive = false
+    remoteCommandTarget = commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
+      guard let self = self else { return .commandFailed }
+      self.remotePttActive.toggle()
+      self.emitHeadsetPttEvent(type: self.remotePttActive ? "press" : "release")
       return .success
     }
+  }
+
+  private func removeRemotePttCommands() {
+    guard let target = remoteCommandTarget else { return }
+    MPRemoteCommandCenter.shared().togglePlayPauseCommand.removeTarget(target)
+    remoteCommandTarget = nil
+    remotePttActive = false
   }
 
   private func emitHeadsetPttEvent(type: String) {

@@ -314,6 +314,7 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
   PlatformAudioInputAdapter({
     required this.backend,
     this.config = AudioCaptureConfig.defaults,
+    this.beforeCaptureStart,
     this.onRouteChanged,
     this.onClippingDetected,
     this.onTapDiscarded,
@@ -339,6 +340,11 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
 
   /// Active capture and cabin guardrail configuration.
   final AudioCaptureConfig config;
+
+  /// Optional async hook awaited strictly before [AudioInputBackend.startRecording]
+  /// (for example, `wakeTrigger.releaseForPtt`) so hands-free wake-word
+  /// capture releases the microphone cleanly before PTT acquires it.
+  final Future<void> Function()? beforeCaptureStart;
 
   /// Optional listener notified when input routing changes.
   final AudioRouteChangedCallback? onRouteChanged;
@@ -427,6 +433,14 @@ class PlatformAudioInputAdapter implements AudioInputAdapter {
       final selectedRoute = await _resolveAndSelectBestRoute();
       if (_isCancelled(generation)) {
         return;
+      }
+
+      final preHook = beforeCaptureStart;
+      if (preHook != null) {
+        await preHook();
+        if (_isCancelled(generation)) {
+          return;
+        }
       }
 
       await backend.startRecording(config: config, route: selectedRoute);

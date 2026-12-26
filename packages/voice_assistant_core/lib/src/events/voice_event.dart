@@ -39,6 +39,9 @@ enum VoiceRejectionReason {
 
   /// Captured buffer was shorter than [VoiceRuntimeConfig.minUtteranceDuration].
   utteranceTooShort,
+
+  /// Microphone permission was denied by the user or OS.
+  permissionDenied,
 }
 
 /// Sealed event hierarchy emitted by [VoiceAssistantSdk.events].

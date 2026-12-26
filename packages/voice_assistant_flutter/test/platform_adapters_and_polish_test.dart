@@ -282,4 +282,286 @@ void main() {
     expect(find.text('Geçerli JSON girin'), findsOneWidget);
     expect(confirmed, isNull);
   });
+
+  test('MethodChannelAudioInputBackend.requestMicrophonePermission round-trips',
+      () async {
+    const channel =
+        MethodChannel(MethodChannelAudioInputBackend.defaultMethodChannelName);
+    var lastIncludeBt = false;
+    var nextResponse = 'granted';
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+      if (call.method == 'requestMicrophonePermission') {
+        final args = call.arguments as Map<Object?, Object?>?;
+        lastIncludeBt = args?['includeBluetoothConnect'] == true;
+        return nextResponse;
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final backend = MethodChannelAudioInputBackend();
+    expect(
+      await backend.requestMicrophonePermission(includeBluetoothConnect: true),
+      MicrophonePermissionStatus.granted,
+    );
+    expect(lastIncludeBt, isTrue);
+
+    nextResponse = 'denied';
+    expect(
+      await backend.requestMicrophonePermission(),
+      MicrophonePermissionStatus.denied,
+    );
+
+    nextResponse = 'unexpected';
+    expect(
+      await backend.requestMicrophonePermission(),
+      MicrophonePermissionStatus.unknown,
+    );
+  });
+
+  test('sharedRouteChanges multiplexes route updates across consumers',
+      () async {
+    const routeChannelName = 'voice_assistant_flutter/test_shared_routes';
+    const codec = StandardMethodCodec();
+    var listenCalls = 0;
+    var cancelCalls = 0;
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel(routeChannelName),
+            (MethodCall call) async {
+      if (call.method == 'listen') {
+        listenCalls++;
+      } else if (call.method == 'cancel') {
+        cancelCalls++;
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel(routeChannelName),
+        null,
+      );
+    });
+
+    const routeChannel = EventChannel(routeChannelName);
+    final backend = MethodChannelAudioInputBackend(routeChannel: routeChannel);
+    final wakeSource =
+        MethodChannelWakeWordAudioSource(routeChannel: routeChannel);
+
+    final aEvents = <List<AudioInputRoute>>[];
+    final bEvents = <List<AudioInputRoute>>[];
+    final subA = backend.routeChanges.listen(aEvents.add);
+    final subB = wakeSource.routeChanges.listen(bEvents.add);
+
+    final envelope = codec.encodeSuccessEnvelope(
+      const <String>['bluetoothLeHeadset', 'builtInMic'],
+    );
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(routeChannelName, envelope, (_) {});
+    await Future<void>.delayed(Duration.zero);
+
+    expect(listenCalls, 1);
+    expect(aEvents.single, <AudioInputRoute>[
+      AudioInputRoute.bluetoothLeHeadset,
+      AudioInputRoute.builtInMic,
+    ]);
+    expect(bEvents.single, <AudioInputRoute>[
+      AudioInputRoute.bluetoothLeHeadset,
+      AudioInputRoute.builtInMic,
+    ]);
+
+    await subA.cancel();
+    expect(cancelCalls, 0);
+    await subB.cancel();
+    expect(cancelCalls, 1);
+  });
+
+  test(
+      'MethodChannelWakeWordAudioSource forwards startFrameStream error to stream',
+      () async {
+    const methodChannelName = 'voice_assistant_flutter/test_wake_method';
+    const frameChannelName = 'voice_assistant_flutter/test_wake_frames';
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel(methodChannelName),
+            (MethodCall call) async {
+      if (call.method == 'startFrameStream') {
+        throw PlatformException(
+          code: 'FRAME_STREAM_FAILED',
+          message: 'Mic permission denied',
+        );
+      }
+      return null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel(frameChannelName),
+            (MethodCall call) async => null);
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel(methodChannelName),
+        null,
+      );
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel(frameChannelName),
+        null,
+      );
+    });
+
+    final source = MethodChannelWakeWordAudioSource(
+      methodChannel: const MethodChannel(methodChannelName),
+      frameChannel: const EventChannel(frameChannelName),
+    );
+    final errorCompleter = Completer<Object>();
+    final sub = source.startFrameStream().listen(
+      (_) {},
+      onError: (Object err) {
+        if (!errorCompleter.isCompleted) {
+          errorCompleter.complete(err);
+        }
+      },
+    );
+    final err = await errorCompleter.future.timeout(const Duration(seconds: 2));
+
+    expect(err, isA<PlatformException>());
+    await sub.cancel();
+    await source.dispose();
+  });
+
+  test(
+      'PlatformAudioInputAdapter awaits beforeCaptureStart (releaseForPtt) before startRecording',
+      () async {
+    final timeline = <String>[];
+    final backend = _TimelineAudioBackend(timeline);
+    final wakeSource = _DelayedStopWakeSource(timeline);
+
+    final sdk = VoiceAssistantSdk(
+      modelProvider: const FileSystemModelProvider(
+        paths: ModelBundlePaths(
+          sttModelPath: '/virtual/stt.bin',
+          llmModelPath: '/virtual/llm.gguf',
+        ),
+      ),
+      actionRegistry: InMemoryActionRegistry(),
+      validateModelFiles: false,
+    );
+    final controller = VoiceAssistantController(
+      sdk: sdk,
+      ownsSdk: true,
+      observeMemoryPressure: false,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    final trigger = WakeWordTrigger(
+      controller: controller,
+      engine: _NoOpWakeEngine(),
+      config: WakeWordConfig(wakePhrases: const <String>['hey app']),
+      audioSource: wakeSource,
+      enableHapticFeedback: false,
+    );
+    addTearDown(trigger.dispose);
+    await trigger.start();
+
+    final adapter = PlatformAudioInputAdapter(
+      backend: backend,
+      beforeCaptureStart: trigger.releaseForPtt,
+    );
+    addTearDown(adapter.dispose);
+
+    await adapter.startCapture();
+    expect(
+      timeline,
+      <String>['wake_stop_start', 'wake_stop_end', 'ptt_start'],
+    );
+  });
+
+  testWidgets('VoiceRejectedRetryBar supports permissionDenied in EN and TR',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VoiceRejectedRetryBar.fromEvent(
+            event: const VoiceRejected(
+              reason: VoiceRejectionReason.permissionDenied,
+              rawTranscript: '',
+            ),
+            strings: const VoiceAssistantStrings.turkish(),
+            onRetry: () {},
+            onQuickEdit: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Mikrofon izni gerekli'), findsOneWidget);
+    expect(find.byIcon(Icons.mic_off_outlined), findsOneWidget);
+    expect(
+      const VoiceAssistantStrings.english()
+          .rejectionHeading(VoiceRejectionReason.permissionDenied),
+      'Microphone permission is required',
+    );
+  });
+}
+
+class _TimelineAudioBackend implements AudioInputBackend {
+  _TimelineAudioBackend(this.timeline);
+
+  final List<String> timeline;
+
+  @override
+  Future<void> startRecording({
+    required AudioCaptureConfig config,
+    required AudioInputRoute route,
+  }) async {
+    timeline.add('ptt_start');
+  }
+
+  @override
+  Future<Int16List> stopRecording() async => Int16List(0);
+
+  @override
+  Future<void> abortRecording() async {}
+
+  @override
+  Future<List<AudioInputRoute>> getAvailableRoutes() async =>
+      const <AudioInputRoute>[AudioInputRoute.builtInMic];
+
+  @override
+  Future<void> selectInputRoute(AudioInputRoute route) async {}
+
+  @override
+  Stream<List<AudioInputRoute>>? get routeChanges => null;
+
+  @override
+  Stream<AudioInterruptionEvent>? get interruptions => null;
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _DelayedStopWakeSource implements WakeWordAudioStreamSource {
+  _DelayedStopWakeSource(this.timeline);
+
+  final List<String> timeline;
+  final StreamController<Int16List> _ctrl =
+      StreamController<Int16List>.broadcast();
+
+  @override
+  Stream<Int16List> startFrameStream({int sampleRateHz = 16000}) =>
+      _ctrl.stream;
+
+  @override
+  Future<void> stopFrameStream() async {
+    timeline.add('wake_stop_start');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    timeline.add('wake_stop_end');
+  }
+
+  @override
+  Future<void> dispose() => _ctrl.close();
 }
