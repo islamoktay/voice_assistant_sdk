@@ -348,9 +348,10 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
 }
 ```
 
-### Optional Hardware PTT Binding
+### Optional Hardware PTT & Hands-Free Wake-Word (`"Hey [App]"`)
 
-To map physical side buttons (e.g., Samsung Galaxy Tab Active5 Active Key) or Bluetooth headset PTT presses to the same controller, bind `PttHardwareTrigger` (`packages/voice_assistant_flutter/lib/src/hardware/ptt_hardware_trigger.dart`), which debounces OS key-repeat events so `startPtt()` fires once per hold.
+- **Hardware PTT buttons:** Map physical side buttons (e.g., Samsung Galaxy Tab Active5 Active Key) or Bluetooth headset PTT presses using `PttHardwareTrigger` (debounces OS key-repeat events).
+- **Hands-free wake-word trigger:** Wire `WakeWordTrigger` + `SttWakeWordEngine` (reuses your loaded `SttEngine` with zero extra models) or a custom KWS `WakeWordEngine`. See [`INTEGRATION_GUIDE.md`](INTEGRATION_GUIDE.md) for the complete snippet.
 
 ## 7. Verify Locally
 

@@ -10,7 +10,7 @@ import 'package:airline_crew_demo/domain/airline_action_validator.dart';
 import 'package:airline_crew_demo/domain/catering_catalog.dart';
 import 'package:airline_crew_demo/domain/manifest_pii_redactor.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:voice_assistant_core/voice_assistant_core.dart';
+import 'package:voice_assistant_flutter/voice_assistant_flutter.dart';
 import 'package:voice_assistant_native/voice_assistant_native.dart';
 
 /// Opt-in real native end-to-end audio-to-action integration test.
@@ -319,6 +319,201 @@ void main() {
             '${missingEnv.join(', ')}'
         : false,
   );
+
+  test(
+    'native wake-word trigger handles one-shot and two-step "Hey Assistant"',
+    () async {
+      final config = NativeModelConfig(
+        sttModelPath: whisperModel!.trim(),
+        llmModelPath: ggufPath!.trim(),
+        vadModelPath: vadModel!.trim(),
+        llamaLibraryPath: llamaLib!.trim(),
+        sttLibraryPath: whisperLib!.trim(),
+        vadLibraryPath: whisperLib.trim(),
+        cpuThreads: 4,
+        maxContextTokens: 1024,
+        sttInitialPrompt:
+            'Hey Assistant. Cabin crew voice commands: seat 14A, seat 22F, '
+            'coffee, water, stock, stok ekranı, kahve, koltuğuna.',
+        useGpu: true,
+      );
+
+      final bundle = await NativeEngineBundle.create(
+        llamaLibraryPath: config.llamaLibraryPath,
+        whisperLibraryPath: config.sttLibraryPath,
+        includeVad: true,
+        vadConfig: SileroVadConfig(
+          cpuThreads: 2,
+          inferenceTimeout: const Duration(seconds: 15),
+        ),
+        llmInferenceTimeoutOverride: const Duration(seconds: 30),
+        sttInferenceTimeoutOverride: const Duration(seconds: 30),
+      );
+      addTearDown(bundle.dispose);
+
+      final runtimeConfig = VoiceRuntimeConfig(
+        cpuThreads: 4,
+        maxContextTokens: 1024,
+        inferenceTimeout: const Duration(seconds: 30),
+        sttInitialPrompt: config.sttInitialPrompt,
+        useGpu: true,
+      );
+
+      final sdk = VoiceAssistantSdk(
+        modelProvider: FileSystemModelProvider(
+          paths: config.toModelBundlePaths(),
+        ),
+        actionRegistry: createAirlineActionRegistry(),
+        entityResolver: createCateringEntityResolver(),
+        piiRedactor: ManifestPiiRedactor(
+          passengerNames: const <String>['Ahmet Yılmaz', 'John Smith'],
+          knownPnrs: const <String>['AB12CD'],
+        ),
+        telemetryStore: InMemoryTelemetryStore(),
+        audioInputAdapter: _ScriptedPcmAudioAdapter(),
+        config: runtimeConfig,
+        vadEngine: bundle.vadEngine,
+        sttEngine: bundle.sttEngine,
+        llmEngine: bundle.llmEngine,
+        actionValidator: AirlineActionValidator().call,
+        validateModelFiles: true,
+      );
+      final controller = VoiceAssistantController(
+        sdk: sdk,
+        ownsSdk: false,
+        observeMemoryPressure: false,
+      );
+      addTearDown(() async {
+        controller.dispose();
+        await sdk.dispose();
+      });
+
+      await controller.initialize();
+
+      final wakeConfig = WakeWordConfig(
+        wakePhrases: <String>['hey assistant'],
+        sensitivity: 0.75,
+        cooldown: const Duration(milliseconds: 500),
+        silenceStopTimeout: const Duration(milliseconds: 1000),
+        maxCommandDuration: const Duration(seconds: 8),
+        noSpeechTimeout: const Duration(seconds: 4),
+      );
+      final wakeEngine = SttWakeWordEngine(
+        sttEngine: bundle.sttEngine,
+        vadEngine: bundle.vadEngine,
+        rollingWindowDuration: const Duration(milliseconds: 4500),
+        checkInterval: const Duration(milliseconds: 500),
+      );
+      final frameSource = _ScriptedWakeFrameSource();
+      final detections = <WakeWordDetection>[];
+      final trigger = WakeWordTrigger(
+        controller: controller,
+        engine: wakeEngine,
+        config: wakeConfig,
+        audioSource: frameSource,
+        enableHapticFeedback: false,
+        onWakeWordDetected: detections.add,
+      );
+      addTearDown(() async {
+        trigger.dispose();
+        await frameSource.dispose();
+      });
+
+      Future<void> streamWav(String fileName) async {
+        final file = File('${audioDir!.trim()}/$fileName');
+        expect(file.existsSync(), isTrue, reason: 'Missing ${file.path}');
+        final pcm = _readPcm16MonoWav(file);
+        const chunkSamples = 4000; // 250 ms at 16 kHz
+        for (var i = 0; i < pcm.length; i += chunkSamples) {
+          final end =
+              (i + chunkSamples < pcm.length) ? i + chunkSamples : pcm.length;
+          frameSource.push(Int16List.sublistView(pcm, i, end));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+        // Wait for serialized async frame pump + SDK pipeline completion.
+        final deadline = DateTime.now().add(const Duration(seconds: 25));
+        while (
+            DateTime.now().isBefore(deadline) && controller.lastEvent == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+
+      // Case 1: One-shot "Hey Assistant, add twenty five waters to stock"
+      sdk.setActiveContext(
+        const ScreenContext(screenId: AirlineScreenIds.inventory),
+      );
+      await trigger.start();
+      await streamWav('07_wake_oneshot_en.wav');
+
+      // ignore: avoid_print
+      print(
+        'WAKE_ROW_1: detections=${detections.length} '
+        'phrase="${detections.isEmpty ? '' : detections.last.wakePhrase}" '
+        'conf=${detections.isEmpty ? 0 : detections.last.confidence.toStringAsFixed(2)} '
+        'trailing="${detections.isEmpty ? '' : detections.last.trailingTranscript ?? ''}" '
+        'event=${controller.lastEvent == null ? 'null' : _formatEvent(controller.lastEvent!)}',
+      );
+      expect(detections, isNotEmpty);
+      expect(controller.lastEvent, isA<VoiceActionDraft>());
+      final oneShotDraft = controller.lastEvent! as VoiceActionDraft;
+      expect(oneShotDraft.tool, AirlineToolNames.adjustStock);
+      expect(oneShotDraft.args['item_name'], 'SKU_WATER_500ML');
+      expect(oneShotDraft.args['delta'], 25);
+
+      // Case 2: Two-step "Hey Assistant" ... "Go to seat 22F"
+      detections.clear();
+      controller.clearLastEvent();
+      wakeEngine.reset();
+      sdk.setActiveContext(
+        const ScreenContext(screenId: AirlineScreenIds.home),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      await streamWav('08_wake_twostep_en.wav');
+
+      // ignore: avoid_print
+      print(
+        'WAKE_ROW_2: detections=${detections.length} '
+        'phrase="${detections.isEmpty ? '' : detections.last.wakePhrase}" '
+        'conf=${detections.isEmpty ? 0 : detections.last.confidence.toStringAsFixed(2)} '
+        'trailing="${detections.isEmpty ? '' : detections.last.trailingTranscript ?? ''}" '
+        'event=${controller.lastEvent == null ? 'null' : _formatEvent(controller.lastEvent!)}',
+      );
+      expect(detections, isNotEmpty);
+      expect(controller.lastEvent, isA<VoiceActionDraft>());
+      final twoStepDraft = controller.lastEvent! as VoiceActionDraft;
+      expect(twoStepDraft.tool, AirlineToolNames.navigate);
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+    skip: missingEnv.isNotEmpty
+        ? 'Missing env vars for opt-in native wake-word E2E test: '
+            '${missingEnv.join(', ')}'
+        : (!File('${audioDir!.trim()}/07_wake_oneshot_en.wav').existsSync() ||
+                !File('${audioDir.trim()}/08_wake_twostep_en.wav').existsSync()
+            ? 'Missing 07_wake_oneshot_en.wav or 08_wake_twostep_en.wav in '
+                'VOICE_ASSISTANT_E2E_AUDIO_DIR'
+            : false),
+  );
+}
+
+class _ScriptedWakeFrameSource implements WakeWordAudioStreamSource {
+  final StreamController<Int16List> _controller =
+      StreamController<Int16List>.broadcast();
+
+  void push(Int16List frame) {
+    if (!_controller.isClosed) {
+      _controller.add(frame);
+    }
+  }
+
+  @override
+  Stream<Int16List> startFrameStream({int sampleRateHz = 16000}) =>
+      _controller.stream;
+
+  @override
+  Future<void> stopFrameStream() async {}
+
+  @override
+  Future<void> dispose() => _controller.close();
 }
 
 bool _isBlank(String? value) => value == null || value.trim().isEmpty;

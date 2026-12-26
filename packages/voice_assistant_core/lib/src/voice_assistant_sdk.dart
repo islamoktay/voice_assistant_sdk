@@ -407,6 +407,100 @@ class VoiceAssistantSdk {
     }
   }
 
+  /// Triggers asynchronous [LlmEngine.preWarm] when weights are already loaded.
+  ///
+  /// Safe to call from wake-word triggers as a latency hint; errors are
+  /// swallowed so pre-warming never disrupts capture.
+  Future<void> preWarmLlm() async {
+    if (_state == VoiceSessionState.disposed) {
+      return;
+    }
+    final llm = llmEngine;
+    if (llm != null && llm.isLoaded) {
+      try {
+        await llm.preWarm();
+      } catch (_) {
+        // Pre-warming is a best-effort latency hint only.
+      }
+    }
+  }
+
+  /// Processes an already-transcribed command (for example, trailing speech
+  /// captured in a one-shot wake-word utterance such as
+  /// `"Hey App, open inventory"`) through Stage 2 (Tier-1 routing) and Stage 3
+  /// (constrained Tier-2 LLM + entity resolution + host validation).
+  Future<void> processTranscript(String transcript) async {
+    _ensureNotDisposed();
+    if (_state == VoiceSessionState.uninitialized) {
+      throw StateError('Call initialize() before calling processTranscript().');
+    }
+    if (_state == VoiceSessionState.processing) {
+      throw StateError(
+        'VoiceAssistantSdk is already processing an utterance.',
+      );
+    }
+    if (killSwitchEnabled) {
+      if (_state == VoiceSessionState.listening) {
+        _setState(VoiceSessionState.ready);
+      }
+      _emitKillSwitchRejected();
+      return;
+    }
+
+    final trimmed = transcript.trim();
+    if (trimmed.isEmpty) {
+      _setState(VoiceSessionState.ready);
+      _emit(
+        const VoiceRejected(
+          reason: VoiceRejectionReason.unrecognized,
+          rawTranscript: '',
+          message: 'Transcript is empty.',
+        ),
+      );
+      return;
+    }
+
+    final requestId = ++_activeRequestId;
+    final requestContext = _activeContext;
+    final stopwatch = Stopwatch()..start();
+    _currentProcessingRequestId = requestId;
+    _resetIdleUnloadTimer();
+    _setState(VoiceSessionState.processing);
+
+    final pipelineFuture = _runTranscriptPipeline(
+      rawTranscript: trimmed,
+      requestId: requestId,
+      requestContext: requestContext,
+      stopwatch: stopwatch,
+    );
+    unawaited(pipelineFuture.catchError((Object _, StackTrace __) {}));
+
+    try {
+      await pipelineFuture.timeout(config.inferenceTimeout);
+    } on TimeoutException {
+      if (_state != VoiceSessionState.disposed &&
+          _currentProcessingRequestId == requestId) {
+        _activeRequestId++;
+        _setState(VoiceSessionState.ready);
+        _emit(
+          VoiceRejected(
+            reason: VoiceRejectionReason.unrecognized,
+            rawTranscript: trimmed,
+            message: 'Voice inference timed out after '
+                '${config.inferenceTimeout.inMilliseconds}ms.',
+          ),
+        );
+      }
+    } finally {
+      if (_currentProcessingRequestId == requestId) {
+        _currentProcessingRequestId = null;
+        if (_state == VoiceSessionState.processing) {
+          _setState(VoiceSessionState.ready);
+        }
+      }
+    }
+  }
+
   /// Immediately unloads LLM weights when the session is idle to relieve
   /// memory pressure (e.g., 4 GB iPad Jetsam protection).
   Future<void> handleMemoryPressure() async {
@@ -577,6 +671,23 @@ class VoiceAssistantSdk {
       );
       return;
     }
+
+    await _runTranscriptPipeline(
+      rawTranscript: rawTranscript,
+      requestId: requestId,
+      requestContext: requestContext,
+      stopwatch: stopwatch,
+    );
+  }
+
+  Future<void> _runTranscriptPipeline({
+    required String rawTranscript,
+    required int requestId,
+    required ScreenContext? requestContext,
+    required Stopwatch stopwatch,
+  }) async {
+    bool isStale() =>
+        _state == VoiceSessionState.disposed || requestId != _activeRequestId;
 
     final screenId = requestContext?.screenId ?? _globalScreenId;
     final actions = actionRegistry.actionsForScreen(screenId);

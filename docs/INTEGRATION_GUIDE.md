@@ -935,6 +935,41 @@ final trigger = PttHardwareTrigger(
 
 Emit press/release maps onto the `voice_assistant_flutter/hardware_ptt` `EventChannel` from native Android/iOS code; OS key-repeat events are automatically debounced.
 
+### Optional Hands-Free Voice Trigger (`"Hey [App]"`)
+
+Enable opt-in wake-word listening alongside `PushToTalkButton` using `WakeWordTrigger` and the built-in `SttWakeWordEngine` (reuses your loaded `SttEngine` + optional `VadEngine` with zero extra model files), or plug in a dedicated low-power KWS implementation of `WakeWordEngine` (e.g., Sherpa-ONNX KWS / openWakeWord):
+
+```dart
+final wakeConfig = WakeWordConfig(
+  wakePhrases: const <String>['hey myapp', 'merhaba myapp'],
+  sensitivity: 0.75,
+  cooldown: const Duration(seconds: 2),
+  silenceStopTimeout: const Duration(milliseconds: 1200),
+  maxCommandDuration: const Duration(seconds: 12),
+);
+
+final wakeEngine = SttWakeWordEngine(
+  sttEngine: bundle.sttEngine,
+  vadEngine: bundle.vadEngine,
+  forcedLanguage: 'en', // or 'tr' / null for auto-detect
+);
+
+final wakeTrigger = WakeWordTrigger(
+  controller: controller,
+  engine: wakeEngine,
+  config: wakeConfig,
+  audioSource: myWakeWordAudioStreamSource, // continuous 16 kHz PCM stream
+);
+
+// Wire to a user toggle (off by default in noisy cabins to save battery):
+// await wakeTrigger.start();
+// await wakeTrigger.stop();
+```
+
+- **One-shot:** Saying `"Hey MyApp, add two coffees"` extracts the trailing command and dispatches immediately via `sdk.processTranscript(...)`.
+- **Two-step:** Saying `"Hey MyApp"` pauses briefly, captures the follow-up command until `silenceStopTimeout` (or `maxCommandDuration`), and dispatches via `sdk.feedPcm(...)`.
+- **PTT priority & HITL safety:** Pressing manual PTT automatically pauses wake-word scanning and resumes afterward. Wake-word commands still emit `VoiceActionDraft`, `VoiceLowConfidence`, or `VoiceRejected` — never auto-committing mutations.
+
 ---
 
 ## 8. OTA Updates, Rollback Watchdog & Kill-Switch
