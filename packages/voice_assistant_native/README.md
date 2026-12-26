@@ -81,15 +81,20 @@ committed to git.
 - Thread count: `VoiceRuntimeConfig.cpuThreads` (default `4`)
 - Context cap: `VoiceRuntimeConfig.maxContextTokens` (default `1024`)
 
-## Opt-In Desktop Native Smoke Test
+## Opt-In Desktop Native Smoke Tests
 
-When stock `libllama.dylib` / `libllama.so` and a local GGUF model are present,
-run the opt-in smoke test:
+When stock `libllama.dylib` / `libllama.so`, `libwhisper.dylib` / `libwhisper.so`,
+and local models are present, run the opt-in smoke tests:
 
 ```bash
 VOICE_ASSISTANT_LLAMA_LIB=/path/to/libllama.dylib \
 VOICE_ASSISTANT_TEST_GGUF=/path/to/qwen3-0.6b-q4_k_m.gguf \
-dart test test/native_smoke_test.dart
+flutter test test/native_smoke_test.dart
+
+VOICE_ASSISTANT_WHISPER_LIB=/path/to/libwhisper.dylib \
+VOICE_ASSISTANT_TEST_WHISPER_MODEL=/path/to/ggml-base.bin \
+VOICE_ASSISTANT_TEST_VAD_MODEL=/path/to/ggml-silero-v5.1.2.bin \
+flutter test test/stt_vad_smoke_test.dart
 ```
 
-Without those environment variables, the smoke test skips cleanly.
+Without those environment variables, the smoke tests skip cleanly.

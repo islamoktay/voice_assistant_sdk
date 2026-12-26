@@ -2,7 +2,7 @@
 
 Minimal copy-paste guide for wiring the offline-first voice assistant SDK into a Flutter host app using the core contracts (`ActionRegistry`, `ModelProvider`, `EntityResolver`, `PiiRedactor`) and `PushToTalkButton`.
 
-For a complete runnable reference app (including airline schemas, Turkish suffix stemming, manifest PII redaction, and native engine profile toggling), see [`examples/airline_crew_demo`](../examples/airline_crew_demo).
+For the full production integration guide (live microphone `AudioInputBackend`, SQLCipher telemetry & delta sync, multi-screen route switching, Android/iOS native builds, OTA updates, and low-confidence merging), see [`INTEGRATION_GUIDE.md`](INTEGRATION_GUIDE.md). For a complete runnable reference app (including airline schemas, Turkish suffix stemming, manifest PII redaction, and native engine profile toggling), see [`examples/airline_crew_demo`](../examples/airline_crew_demo).
 
 ## 1. Add Dependencies
 
@@ -312,8 +312,10 @@ class _VoiceDemoPageState extends State<VoiceDemoPage> {
                 ),
               VoiceRejected() => VoiceRejectedRetryBar.fromEvent(
                   event: event,
-                  onRetry: () => unawaited(controller.startPtt()),
+                  // Clear the rejected event so the user can hold PTT again.
+                  onRetry: controller.clearLastEvent,
                   onQuickEdit: () {
+                    controller.clearLastEvent();
                     // Open manual edit fallback UI.
                   },
                 ),

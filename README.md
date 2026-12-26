@@ -6,16 +6,21 @@ Offline-first, Flutter-first embedded voice assistant SDK organized as a Dart 3.
 
 | Package | Description |
 | --- | --- |
-| [`packages/voice_assistant_core`](packages/voice_assistant_core) | Headless pure-Dart SDK: lifecycle orchestration, pluggable domain contracts (`ActionRegistry`, `ModelProvider`, `EntityResolver`, `PiiRedactor`, `AudioInputAdapter`, `TelemetryStore`), typed `Stream<VoiceEvent>`, and upcoming native FFI bindings. |
-| [`packages/voice_assistant_flutter`](packages/voice_assistant_flutter) | Optional Flutter UI & platform companion kit: `VoiceAssistantController` (`ChangeNotifier`), accessible `PushToTalkButton`, and upcoming Glance-and-Tap confirmation & hardware PTT adapters. |
+| [`packages/voice_assistant_core`](packages/voice_assistant_core) | Headless pure-Dart SDK: 3-stage pipeline orchestration, `SchemaGbnfCompiler` (with `maxItems`), `Tier1IntentRouter`, `TurkishSuffixStemmer`, `FuzzyCatalogEntityResolver`, `OtaModelUpdater`, `RollbackWatchdog`, and pluggable domain contracts. |
+| [`packages/voice_assistant_flutter`](packages/voice_assistant_flutter) | Optional Flutter UI & platform companion kit: `VoiceAssistantController`, drag-safe `PushToTalkButton`, HITL widgets (`GlanceAndTapDraftSheet`, `LowConfidenceQuickPickChips`, `VoiceRejectedRetryBar`), `PlatformAudioInputAdapter`, `PttHardwareTrigger`, and `SqlCipherTelemetryStore`. |
+| [`packages/voice_assistant_native`](packages/voice_assistant_native) | Flutter FFI plugin wrapping stock `llama.cpp`, `whisper.cpp`, and Silero VAD inside a shared background `Isolate` (`NativeEngineBundle`). |
+
+## Documentation
+
+- [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — Minimal copy-paste setup.
+- [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) — End-to-end host-app guide (live microphone, SQLCipher telemetry, route-aware context switching, Android/iOS builds, OTA updates, and tuning).
+- [`docs/PILOT_CHECKLIST.md`](docs/PILOT_CHECKLIST.md) — MDM, privacy, acoustic QA, and hardware sign-off checklist.
+- [`examples/airline_crew_demo`](examples/airline_crew_demo) — Runnable reference integration app (with optional native E2E test).
 
 ## Getting Started
 
 ```bash
-flutter pub get
-dart analyze --fatal-infos packages/voice_assistant_core packages/voice_assistant_flutter
-(cd packages/voice_assistant_core && dart test)
-(cd packages/voice_assistant_flutter && flutter test)
+./scripts/verify_workspace.sh
 ```
 
 ## Architecture Summary
